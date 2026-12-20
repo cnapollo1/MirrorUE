@@ -4,8 +4,10 @@ import Foundation
 enum ConnectionState: Equatable {
     case idle
     case pickingDevice
+    case startingScreen
     case openingTunnel(link: String)
     case attachingHID(link: String)
+    case connectingControls(link: String)
     case startingCapture
     case connected(codec: String)
     case recovering(message: String, attempt: Int)
@@ -15,8 +17,10 @@ enum ConnectionState: Equatable {
         switch self {
         case .idle: return "Waiting for device…"
         case .pickingDevice: return "Select an iPhone"
+        case .startingScreen: return "Starting screen capture…"
         case .openingTunnel: return "Opening tunnel…"
         case .attachingHID: return "Attaching controls…"
+        case .connectingControls: return "Attaching controls…"
         case .startingCapture: return "Waiting for screen…"
         case .connected: return "Connected"
         case .recovering(let message, let attempt): return "\(message) (\(attempt)/3)"
@@ -32,6 +36,12 @@ enum ConnectionState: Equatable {
                 "○  Unlock & Trust this Mac",
                 "○  Enable Developer Mode",
             ]
+        case .startingScreen:
+            return [
+                "●  Start screen capture",
+                "○  Open CoreDevice tunnel",
+                "○  Attach HID control",
+            ]
         case .openingTunnel:
             return [
                 "●  Open CoreDevice tunnel",
@@ -43,6 +53,12 @@ enum ConnectionState: Equatable {
                 "✓  Open CoreDevice tunnel",
                 "●  Attach HID control",
                 "○  Start screen capture",
+            ]
+        case .connectingControls:
+            return [
+                "✓  Start screen capture",
+                "●  Open CoreDevice tunnel",
+                "○  Attach HID control",
             ]
         case .startingCapture:
             return [
@@ -77,10 +93,10 @@ enum ConnectionState: Equatable {
             return ("cable.connector", "USB · waiting")
         case .pickingDevice:
             return ("cable.connector", "USB · pick a phone")
-        case .openingTunnel(let link), .attachingHID(let link):
+        case .openingTunnel(let link), .attachingHID(let link), .connectingControls(let link):
             let wifi = link.lowercased().contains("wi")
             return (wifi ? "wifi" : "cable.connector", link)
-        case .startingCapture:
+        case .startingScreen, .startingCapture:
             return ("sparkles.tv", "capture…")
         case .connected(let codec):
             return ("sparkles.tv", codec)

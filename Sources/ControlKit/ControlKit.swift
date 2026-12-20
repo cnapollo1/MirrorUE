@@ -153,6 +153,19 @@ public final class ControlClient: @unchecked Sendable {
         post("/music-safe", ["on": on])
     }
 
+    /// Put Unicode text on the phone pasteboard and press Cmd+V.
+    ///
+    /// The HID engine writes the pasteboard through the CoreDevice pasteboard
+    /// service, so this works for CJK / emoji that have no HID key usage.
+    public func pasteText(_ text: String) async {
+        _ = try? await requestJSON(
+            method: "POST",
+            path: "/paste-text",
+            body: ["text": text],
+            timeout: 4
+        )
+    }
+
     /// Release every virtual key on the phone (clear stuck WASD / Shift).
     public func keyboardReset() {
         if let hid, hid.isAvailable {

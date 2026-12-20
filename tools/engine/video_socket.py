@@ -301,6 +301,11 @@ class VideoSocketPublisher:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         sock = writer.get_extra_info("socket")
+        # Python 3.11+ asyncio wraps sockets in TransportSocket, which lacks
+        # sendall/send_fds (SCM_RIGHTS) — unwrap to the real socket.
+        raw = getattr(sock, "_sock", None)
+        if raw is not None:
+            sock = raw
         try:
             head = await reader.readexactly(HELLO.size)
             _, magic, version, _features = HELLO.unpack(head)

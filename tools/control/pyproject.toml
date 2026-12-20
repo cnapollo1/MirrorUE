@@ -1,0 +1,17 @@
+[project]
+name = "ios-multidev"
+version = "0.1.0"
+description = "Multi-iPhone control center: MirrorUE HID + pymobiledevice3"
+requires-python = ">=3.11"
+dependencies = [
+    "pymobiledevice3>=4.0.0",
+    "asyncio",
+    "aiofiles>=23.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio", "ruff"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"

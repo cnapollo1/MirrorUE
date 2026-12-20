@@ -44,7 +44,7 @@ BIN_PATH="$(swift build -c release --show-bin-path)/MirrorUE"
 mkdir -p bin
 cp -f "$BIN_PATH" bin/MirrorUE
 
-if [[ ! -f "bin/MirrorUEEngine" ]]; then
+if [[ ! -f "bin/MirrorUEEngine/MirrorUEEngine" && ! -f "bin/MirrorUEEngine" ]]; then
   echo -e "\n${CYAN}==> Freezing CoreDevice engine binary...${RESET}"
   ./tools/build_engine.sh
 fi
@@ -61,7 +61,11 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 cp -f "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/MirrorUE"
 chmod +x "$APP_BUNDLE/Contents/MacOS/MirrorUE"
 
-if [[ -f "bin/MirrorUEEngine" ]]; then
+if [[ -d "bin/MirrorUEEngine" ]]; then
+  rm -rf "$APP_BUNDLE/Contents/MacOS/MirrorUEEngine"
+  cp -R "bin/MirrorUEEngine" "$APP_BUNDLE/Contents/MacOS/MirrorUEEngine"
+  chmod +x "$APP_BUNDLE/Contents/MacOS/MirrorUEEngine/MirrorUEEngine"
+elif [[ -f "bin/MirrorUEEngine" ]]; then
   cp -f "bin/MirrorUEEngine" "$APP_BUNDLE/Contents/MacOS/MirrorUEEngine"
   chmod +x "$APP_BUNDLE/Contents/MacOS/MirrorUEEngine"
 fi

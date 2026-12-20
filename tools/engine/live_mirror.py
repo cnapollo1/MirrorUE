@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 from hid_socket import HID_PATH, HidSocketServer
 from video_socket import SHM_PATH, VIDEO_PATH, VideoSocketPublisher
+from audio_socket import AUDIO_PATH, AudioSocketServer
 
 LOG = logging.getLogger("mirrorue.live")
 
@@ -30,6 +31,7 @@ BUTTONS = {
 
 USE_NATIVE = os.environ.get("MIRRORUE_NATIVE", "").strip() in ("1", "true", "yes", "on")
 VIDEO_TRANSPORT = "unix"
+RSD_META_PATH = os.environ.get("MIRRORUE_RSD_META", "/tmp/mirrorue_rsd.json")
 APP_CATALOG_TTL_SECONDS = 300.0
 MAX_OPEN_APP_BODY_BYTES = 4_096
 MAX_APP_IDENTIFIER_CHARACTERS = 256
@@ -161,6 +163,20 @@ def _launch_pid(response: Any) -> Optional[int]:
 async def open_tunnel(udid: str, connection_type: str):
     import pymobiledevice3.remote.userspace_tunnel as ut
 
+    if connection_type == "Network":
+        # Wi-Fi: RemotePairing over bonjour first (no usbmux entry needed).
+        try:
+            tunnel = ut.UserspaceRsdTunnel(serial=udid, autopair=False, remotepairing=True)
+            try:
+                rsd = await tunnel.aopen()
+                return tunnel, rsd
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await tunnel.aclose()
+                raise
+        except Exception as exc:
+            LOG.info("RemotePairing tunnel failed (%s); trying usbmux network", exc)
+
     orig = ut.create_using_usbmux
 
     async def _create(*args: Any, **kwargs: Any):
@@ -193,6 +209,11 @@ class MirrorEngine:
             ltrp_enabled=False,
         )
         self._video = None
+        self._audio_sock = AudioSocketServer()
+        self._display_svc: Any = None
+        self._audio_rtcp_dest: Optional[tuple[str, int]] = None
+        self._audio_local_ssrc: int = 0
+        self._audio_remote_ssrc: int = 0
         self._music_safe = False
         self._tasks: list[asyncio.Task] = []
         # Virtual-keyboard bitmap currently held on the phone.
@@ -220,6 +241,10 @@ class MirrorEngine:
         self._app_catalog: tuple[AppRecord, ...] = ()
         self._app_catalog_loaded_at = 0.0
         self._app_catalog_lock = asyncio.Lock()
+        # iOS < 27 has no CoreDevice display stream. MediaKit (CMIO) then owns
+        # the picture and touch falls back to Indigo digitizer events.
+        self._indigo_touch = False
+        self._indigo_touching = False
         if USE_NATIVE:
             orig = self._vnc._broadcast_frame
             from vt_direct import apply_direct_frames
@@ -242,6 +267,15 @@ class MirrorEngine:
 
             apply_rctl(self._vnc)
             LOG.info("RCTL enabled (Xcode-style rate control)")
+
+        # Diagnostics: count decoder error callbacks (missing refs, VT failures).
+        orig_decode_err = getattr(self._vnc, "_on_decode_error_from_worker", None)
+        if callable(orig_decode_err):
+            def _counted_decode_err() -> None:
+                self._vnc._decode_errors = getattr(self._vnc, "_decode_errors", 0) + 1
+                orig_decode_err()
+
+            self._vnc._on_decode_error_from_worker = _counted_decode_err  # type: ignore[method-assign]
 
     async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -287,10 +321,16 @@ class MirrorEngine:
                     "h": self._vnc._fb_height,
                     "music_safe": self._music_safe,
                     "frames_emitted": getattr(self._vnc, "_frames_emitted", 0),
+                    "decode_errors": getattr(self._vnc, "_decode_errors", 0),
+                    "rtp_seq_gaps": getattr(self._vnc, "_rtp_seq_gaps", 0),
+                    "rtp_au_dropped": getattr(self._vnc, "_rtp_au_dropped", 0),
+                    "refresh_pending": bool(getattr(self._vnc, "_refresh_pending", False)),
+                    "keyframe_required": bool(getattr(self._vnc, "_keyframe_required", False)),
                     "foreground": self._foreground_status(),
                 }
                 if self._video is not None:
                     payload["native"] = self._video.metrics()
+                payload["audio"] = self._audio_sock.metrics
                 await self._json(writer, 200, payload)
             elif path == "/open-app" and method == "POST":
                 code, payload = await self._open_app_request(body)
@@ -333,6 +373,11 @@ class MirrorEngine:
             elif path == "/keyboard-reset" and method == "POST":
                 await self._keyboard_reset()
                 await self._json(writer, 200, {"ok": True})
+            elif path == "/paste-text" and method == "POST":
+                d = json.loads(body.decode("utf-8"))
+                text = str(d.get("text", ""))
+                ok = await self._paste_text(text)
+                await self._json(writer, 200, {"ok": True, "pasted": ok, "chars": len(text)})
             else:
                 await self._json(writer, 404, {"error": "not found"})
         except Exception as exc:
@@ -790,6 +835,9 @@ class MirrorEngine:
         except Exception as exc:
             LOG.warning("UniversalHID warm-up failed: %s", exc)
             return
+        if os.environ.get("MIRRORUE_NO_KB_WARMUP") == "1":
+            LOG.info("keyboard warm-up skipped (MIRRORUE_NO_KB_WARMUP=1) — soft keyboard stays available")
+            return
         try:
             await self._ensure_keyboard_service()
         except Exception as exc:
@@ -806,6 +854,27 @@ class MirrorEngine:
         )
 
         async def once() -> None:
+            if self._indigo_touch:
+                from pymobiledevice3.remote.core_device.hid_service import (
+                    DIGITIZER_EVENT_END,
+                    DIGITIZER_EVENT_POSITION,
+                    DIGITIZER_EVENT_START,
+                )
+
+                await self._vnc._ensure_indigo()
+                indigo = self._vnc._indigo
+                assert indigo is not None
+                fx = max(0.0, min(1.0, x / 65535.0))
+                fy = max(0.0, min(1.0, y / 65535.0))
+                async with self._vnc._hid_lock:
+                    if op == "contact":
+                        ev = DIGITIZER_EVENT_POSITION if self._indigo_touching else DIGITIZER_EVENT_START
+                        self._indigo_touching = True
+                    else:
+                        ev = DIGITIZER_EVENT_END
+                        self._indigo_touching = False
+                    await indigo.send_digitizer(fx, fy, ev)
+                return
             await self._vnc._ensure_hid()
             uhs = self._vnc._uhs
             assert uhs is not None
@@ -815,6 +884,22 @@ class MirrorEngine:
                 await uhs.send_touchscreen(st, x, y, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
 
         await self._run_hid(f"touch:{op}", once)
+
+    async def _tunnel_watchdog(self) -> None:
+        """Exit when the CoreDevice tunnel dies so the app can restart us.
+
+        Some events (e.g. the app starting CoreMediaIO screen capture) make
+        the device drop the current userspace tunnel. A fresh engine started
+        afterwards gets a tunnel that survives, so exit and let the app boot
+        a new engine instead of sitting here without HID.
+        """
+        from pymobiledevice3.remote import userspace_tunnel
+
+        while True:
+            await asyncio.sleep(0.5)
+            if not userspace_tunnel.USERSPACE_ACTIVE:
+                LOG.warning("tunnel transport lost — exiting for engine restart")
+                os._exit(1)
 
     async def _music_handler(self, on: bool) -> None:
         self._music_safe = on
@@ -830,6 +915,116 @@ class MirrorEngine:
         else:
             with contextlib.suppress(Exception):
                 await self._vnc._send_rtcp_pli()
+
+    async def _audio_udp_recv(self, transport: Any) -> None:
+        """Receive the device's AAC-ELD RTP audio, decode to s16le 48 kHz stereo,
+        and broadcast PCM chunks on the audio Unix socket."""
+        from pymobiledevice3.remote.core_device.aac_eld import (
+            AAC_ELD_ASC_48K_STEREO_480,
+            AACELDDecoder,
+        )
+        from pymobiledevice3.remote.core_device.rtp import rtp_payload
+
+        try:
+            decoder = AACELDDecoder(AAC_ELD_ASC_48K_STEREO_480)
+        except Exception:
+            LOG.exception("AAC-ELD decoder failed to open")
+            return
+        LOG.info("audio decoder ready: AAC-ELD -> s16le 48 kHz stereo")
+
+        consecutive_errors = 0
+        while True:
+            try:
+                data = await transport.recv(65535)
+            except (OSError, asyncio.CancelledError):
+                return
+            except Exception:
+                LOG.exception("audio recv task crashed")
+                return
+            payload = rtp_payload(data)
+            if not payload:
+                continue
+            try:
+                pcm = decoder.decode(payload)
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                LOG.debug("audio decode failed (%s) -- dropping packet", exc)
+                if consecutive_errors >= 5:
+                    LOG.warning("audio decoder stuck after 5 errors -- recreating")
+                    try:
+                        decoder = AACELDDecoder(AAC_ELD_ASC_48K_STEREO_480)
+                        consecutive_errors = 0
+                    except Exception:
+                        LOG.exception("audio decoder recreation failed")
+                continue
+            if pcm:
+                self._audio_sock.push_pcm(pcm)
+
+    async def _audio_rtcp_loop(self, transport: Any) -> None:
+        """Send a keepalive RTCP RR every second; without it the device reaps
+        the audio session after ~20 s (RTCPTimeoutInterval) and stops sending."""
+        from pymobiledevice3.remote.core_device.rtp import rtcp_receiver_report, rtcp_sdes
+
+        while True:
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                return
+            if not self._audio_rtcp_dest:
+                continue
+            packet = rtcp_receiver_report(
+                self._audio_local_ssrc, self._audio_remote_ssrc, 0
+            ) + rtcp_sdes(self._audio_local_ssrc)
+            try:
+                await transport.sendto(packet, *self._audio_rtcp_dest)
+            except OSError:
+                return
+
+    async def _video_decode_watchdog(self) -> None:
+        """Recover when the HEVC decoder stalls on missing references.
+
+        Over Wi-Fi a burst of RTP loss (a sequence gap) leaves the RPS tracker
+        with missing reference frames; every later P-frame is rejected and
+        ``_refresh_pending`` stays set after the single PLI, so the picture
+        freezes while HID keeps working. Retry a keyframe request once, then
+        exit so the app re-boots the engine with a clean display stream.
+        """
+        loop = asyncio.get_running_loop()
+        prev_sent: Optional[int] = None
+        prev_err: Optional[int] = None
+        stuck_ticks = 0
+        while True:
+            await asyncio.sleep(2.0)
+            vnc = getattr(self, "_vnc", None)
+            if vnc is None:
+                continue
+            sent = int(self._video.metrics().get("sent", 0)) if self._video is not None else 0
+            err = int(getattr(vnc, "_decode_errors", 0))
+            if prev_sent is not None and sent == prev_sent and err > (prev_err or 0) + 5:
+                stuck_ticks += 1
+                if stuck_ticks == 1:
+                    try:
+                        vnc._refresh_pending = False
+                        vnc._keyframe_required = True
+                        vnc._fir_attempts = 0
+                        vnc._fire_decoder_refresh(loop.time(), reason="watchdog")
+                        LOG.warning(
+                            "video decoder stalled (%d errors, no new frames) — retrying keyframe request",
+                            err,
+                        )
+                    except Exception as exc:
+                        LOG.warning("watchdog keyframe retry failed (%s)", exc)
+                elif stuck_ticks >= 3:
+                    LOG.warning(
+                        "video decoder stuck after keyframe retries (%d errors) — exiting for a clean restart",
+                        err,
+                    )
+                    os._exit(1)
+            else:
+                stuck_ticks = 0
+            prev_sent = sent
+            prev_err = err
 
     def _write_rsd_meta(self, transport: Any) -> None:
         try:
@@ -849,10 +1044,15 @@ class MirrorEngine:
                 "video_socket": VIDEO_PATH,
                 "video_shm": SHM_PATH,
                 "video_transport": VIDEO_TRANSPORT,
+                "audio_socket": AUDIO_PATH,
+                # True when the engine streams video itself (CoreDevice display
+                # stream, iOS 27+). The app then skips CoreMediaIO capture, which
+                # would otherwise tear down this tunnel.
+                "display_stream": not self._indigo_touch,
                 "fb_path": os.environ.get("MIRRORUE_FB_PATH", "/tmp/mirrorue_zero.fb"),
                 "fb_meta": os.environ.get("MIRRORUE_SHM_META", "/tmp/mirrorue_zero_shm.json"),
             }
-            with open("/tmp/mirrorue_rsd.json", "w", encoding="utf-8") as f:
+            with open(RSD_META_PATH, "w", encoding="utf-8") as f:
                 json.dump(meta, f)
         except Exception as exc:
             LOG.debug("rsd meta write failed: %s", exc)
@@ -945,12 +1145,20 @@ class MirrorEngine:
             held_now.update(group)
         self._pressed_keys = held_now
 
+        modifiers = tuple(u for u in usages if 0xE0 <= u <= 0xE7)
+
         async def once() -> None:
             await self._ensure_keyboard_service()
             uhs = self._vnc._uhs
             sid = self._vnc._kb_service_id
             assert uhs is not None and sid is not None
             async with self._vnc._hid_lock:
+                # iOS ignores a modifier that first arrives together with the
+                # character key (same note as pymobiledevice3's CLI): establish
+                # Shift/Ctrl/Alt/Cmd in its own report first (Cmd+V, Shift+A).
+                if down and modifiers and len(modifiers) < len(usages):
+                    await uhs.send_keyboard(sid, modifiers)
+                    await asyncio.sleep(0.03)
                 await uhs.send_keyboard(sid, self._pressed_keys)
 
         try:
@@ -962,9 +1170,12 @@ class MirrorEngine:
         """Release every virtual key — call when focusing UI / text fields."""
         self._active_typing.clear()
         self._pressed_keys.clear()
+        if self._vnc._kb_service_id is None:
+            # Never register the virtual keyboard just to send an empty report:
+            # creating it makes iOS hide the on-screen keyboard.
+            return
 
         async def once() -> None:
-            await self._ensure_keyboard_service()
             uhs = self._vnc._uhs
             sid = self._vnc._kb_service_id
             assert uhs is not None and sid is not None
@@ -976,43 +1187,120 @@ class MirrorEngine:
         except RuntimeError:
             return
 
+    async def _paste_text(self, text: str) -> bool:
+        """Put ``text`` on the device pasteboard and press Cmd+V.
+
+        CoreDevice's pasteboard service accepts any Unicode string (CJK,
+        emoji); the HID keyboard then sends Cmd+V (modifier pre-report in
+        ``_key``). Works for both USB and Wi-Fi tunnels.
+        """
+        if not text:
+            return False
+        from pymobiledevice3.remote.core_device.pasteboard_service import PasteboardService
+
+        async with PasteboardService(self._rsd) as pb:
+            await pb.set_text(text)
+        await self._key(True, 0x19, "", 0x08)
+        await asyncio.sleep(0.06)
+        await self._key(False, 0x19, "", 0x08)
+        await self._keyboard_reset()
+        return True
+
 
 async def _mirror_engine_run(self) -> None:
-    from pymobiledevice3.remote.core_device.display_service import DisplayService
-    from pymobiledevice3.remote.core_device.screen_stream import open_media_receiver
+    from pymobiledevice3.exceptions import DeviceVersionNotSupportedError
 
-    svc = DisplayService(self._rsd)
-    await svc.connect()
-    transport, receiver_ip = open_media_receiver(svc, (8 * 1024 * 1024, 4 * 1024 * 1024))
-    sid = uuid.uuid4()
-    answer = await svc.start_video_stream(
-        receiver_ip=receiver_ip,
-        receiver_port=transport.port,
-        sender_ip=self._vnc._sender_ip,
-        display_id=1,
-        client_session_id=sid,
-        allow_rtcp_fb=True,
-        ltrp_enabled=False,
-    )
-    cfg = answer["connection"].get("streamConfig", {})
-    source_port = int(cfg.get("SourcePort", 0))
-    self._vnc._local_ssrc = int(cfg.get("RemoteSSRC", 0))
-    self._vnc._remote_ssrc = int(cfg.get("LocalSSRC", 0))
-    self._vnc._rtcp_dest = (self._vnc._sender_ip, source_port) if source_port else None
-    self._vnc._active_transport = transport
     loop = asyncio.get_running_loop()
     self._vnc._loop = loop
-    LOG.info(
-        "live video up: %dx%d HEVC → VT BGRA",
-        int(cfg.get("CustomWidth", 0)),
-        int(cfg.get("CustomHeight", 0)),
+    transport: Any = None
+    tasks: list[asyncio.Task] = []
+    # Video defaults to MediaKit (CoreMediaIO): zero-copy, no decode, 120 Hz.
+    # The engine stays HID-only so the tunnel survives CMIO capture. Set
+    # MIRRORUE_DISPLAY_STREAM=1 to opt back into the CoreDevice display stream.
+    use_stream = os.environ.get("MIRRORUE_DISPLAY_STREAM", "0").strip().lower() not in (
+        "0",
+        "false",
+        "no",
     )
-    self._tasks = [
-        asyncio.create_task(self._vnc._udp_recv_and_pipe(transport)),
-        asyncio.create_task(self._vnc._decoder_refresh_loop()),
-        asyncio.create_task(self._vnc._rtcp_send_loop(transport)),
-        asyncio.create_task(self._foreground_monitor_loop(), name="foreground-monitor"),
-    ]
+    if not use_stream:
+        LOG.info("display stream disabled (MIRRORUE_DISPLAY_STREAM default 0) — HID-only engine, video via MediaKit")
+        self._indigo_touch = True
+    else:
+        try:
+            from pymobiledevice3.remote.core_device.display_service import DisplayService
+            from pymobiledevice3.remote.core_device.screen_stream import open_media_receiver
+
+            svc = DisplayService(self._rsd)
+            await svc.connect()
+            transport, receiver_ip = open_media_receiver(svc, (8 * 1024 * 1024, 4 * 1024 * 1024))
+            sid = uuid.uuid4()
+            answer = await svc.start_video_stream(
+                receiver_ip=receiver_ip,
+                receiver_port=transport.port,
+                sender_ip=self._vnc._sender_ip,
+                display_id=1,
+                client_session_id=sid,
+                allow_rtcp_fb=True,
+                ltrp_enabled=False,
+            )
+            cfg = answer["connection"].get("streamConfig", {})
+            source_port = int(cfg.get("SourcePort", 0))
+            self._vnc._local_ssrc = int(cfg.get("RemoteSSRC", 0))
+            self._vnc._remote_ssrc = int(cfg.get("LocalSSRC", 0))
+            self._vnc._rtcp_dest = (self._vnc._sender_ip, source_port) if source_port else None
+            self._vnc._active_transport = transport
+            LOG.info(
+                "live video up: %dx%d HEVC → VT BGRA",
+                int(cfg.get("CustomWidth", 0)),
+                int(cfg.get("CustomHeight", 0)),
+            )
+            tasks = [
+                asyncio.create_task(self._vnc._udp_recv_and_pipe(transport)),
+                asyncio.create_task(self._vnc._decoder_refresh_loop()),
+                asyncio.create_task(self._vnc._rtcp_send_loop(transport)),
+            ]
+            # Audio (device system output): AAC-ELD RTP → s16le 48 kHz stereo → audio socket.
+            try:
+                a_transport, a_receiver_ip = open_media_receiver(
+                    svc, (4 * 1024 * 1024, 1 * 1024 * 1024)
+                )
+                a_answer = await svc.start_audio_stream(
+                    receiver_ip=a_receiver_ip,
+                    receiver_port=a_transport.port,
+                    sender_ip=self._vnc._sender_ip,
+                    client_session_id=sid,
+                )
+                acfg = a_answer["connection"].get("streamConfig", {})
+                a_source_port = int(acfg.get("SourcePort", 0))
+                self._audio_local_ssrc = int(acfg.get("RemoteSSRC", 0))
+                self._audio_remote_ssrc = int(acfg.get("LocalSSRC", 0))
+                self._audio_rtcp_dest = (
+                    (self._vnc._sender_ip, a_source_port) if a_source_port else None
+                )
+                self._display_svc = svc  # keep the RemoteXPC connection referenced
+                LOG.info(
+                    "live audio up: PT=%s mode=%s",
+                    acfg.get("RxPayloadType"),
+                    acfg.get("AudioStreamMode"),
+                )
+                tasks.append(asyncio.create_task(self._audio_udp_recv(a_transport)))
+                if self._audio_rtcp_dest:
+                    tasks.append(asyncio.create_task(self._audio_rtcp_loop(a_transport)))
+            except Exception as exc:
+                LOG.warning("audio stream failed to start (%s)", exc)
+        except DeviceVersionNotSupportedError as exc:
+            # iOS < 27: CoreDevice display stream is unavailable. Keep the engine
+            # alive for HID control; MediaKit (CoreMediaIO) provides the picture.
+            LOG.info("display stream unsupported (%s) — HID-only engine, video via MediaKit", exc)
+            self._indigo_touch = True
+        except Exception as exc:
+            LOG.warning("display stream failed to start (%s) — continuing without engine video", exc)
+            self._indigo_touch = True
+    tasks.append(asyncio.create_task(self._foreground_monitor_loop(), name="foreground-monitor"))
+    tasks.append(asyncio.create_task(self._tunnel_watchdog(), name="tunnel-watchdog"))
+    if use_stream and self._video is not None:
+        tasks.append(asyncio.create_task(self._video_decode_watchdog(), name="video-decode-watchdog"))
+    self._tasks = tasks
     self._write_rsd_meta(transport)
     hid = HidSocketServer()
     hid.bind(
@@ -1028,6 +1316,7 @@ async def _mirror_engine_run(self) -> None:
     await self._warm_hid()
     if self._video is not None:
         await self._video.start()
+    await self._audio_sock.start()
     try:
         server = await asyncio.start_server(self._handle_http, "127.0.0.1", self._http_port, reuse_address=True)
     except OSError:
@@ -1043,13 +1332,15 @@ async def _mirror_engine_run(self) -> None:
         await hid.stop()
         if self._video is not None:
             await self._video.stop()
+        await self._audio_sock.close()
         for t in self._tasks:
             t.cancel()
         with contextlib.suppress(Exception):
             await asyncio.gather(*self._tasks, return_exceptions=True)
         await self._vnc._stop_hid()
         with contextlib.suppress(Exception):
-            transport.close()
+            if transport is not None:
+                transport.close()
 
 
 MirrorEngine.run = _mirror_engine_run  # type: ignore[method-assign]

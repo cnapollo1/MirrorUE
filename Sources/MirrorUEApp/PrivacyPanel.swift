@@ -3,13 +3,13 @@ import AppKit
 /// In-app privacy & security explanation (Product review §12).
 final class PrivacyPanel: NSView {
     var onClose: (() -> Void)?
+    private let effect = NSVisualEffectView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
 
-        let effect = NSVisualEffectView()
         effect.material = .hudWindow
         effect.blendingMode = .withinWindow
         effect.state = .active
@@ -69,6 +69,7 @@ final class PrivacyPanel: NSView {
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(backdrop(_:)))
+        click.delegate = self
         addGestureRecognizer(click)
     }
 
@@ -78,5 +79,11 @@ final class PrivacyPanel: NSView {
     @objc private func close() { onClose?() }
     @objc private func backdrop(_ gr: NSClickGestureRecognizer) {
         // Ignore — require Close button for intentional dismiss of legal text.
+    }
+}
+
+extension PrivacyPanel: NSGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

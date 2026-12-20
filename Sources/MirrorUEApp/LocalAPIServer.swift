@@ -30,6 +30,8 @@ final class LocalAPIServer {
     var controlProvider: (() -> ControlClient?)?
     var touchModeProvider: (() -> TouchMap.Mode)?
     var statusProvider: (() -> [String: Any])?
+    /// Called after settings change (Bool = capture restart may be needed).
+    var onSettingsApplied: ((Bool) -> Void)?
     /// Writes the latest phone frame; returns path or nil. maxWidth 0 = full size.
     var frameProvider: ((_ maxWidth: Int, _ format: String) -> String?)?
     /// Returns raw in-memory encoded JPEG data directly (~2ms GPU hardware encoding).
@@ -55,6 +57,7 @@ final class LocalAPIServer {
     /// Reactive stream continuations
     private var h264Continuations: [UUID: AsyncStream<Data>.Continuation] = [:]
     private var frameContinuations: [UUID: AsyncStream<Data>.Continuation] = [:]
+    private var audioContinuations: [UUID: AsyncStream<Data>.Continuation] = [:]
     private let frameLock = NSLock()
 
     /// True when at least one WebSocket or MJPEG client is actively subscribed.
@@ -74,6 +77,12 @@ final class LocalAPIServer {
         frameLock.lock()
         defer { frameLock.unlock() }
         return !frameContinuations.isEmpty
+    }
+
+    var audioClientCount: Int {
+        frameLock.lock()
+        defer { frameLock.unlock() }
+        return audioContinuations.count
     }
 
     /// Call this from H264StreamEncoder whenever a new H.264 Annex B packet is ready.
@@ -125,6 +134,32 @@ final class LocalAPIServer {
     private func unsubscribeFrames(id: UUID) {
         frameLock.lock()
         frameContinuations.removeValue(forKey: id)
+        frameLock.unlock()
+    }
+
+    /// Call whenever a captured audio chunk (s16le 48 kHz stereo PCM) is ready.
+    func pushAudio(_ pcm: Data) {
+        frameLock.lock()
+        let conts = audioContinuations
+        frameLock.unlock()
+        for cont in conts.values {
+            cont.yield(pcm)
+        }
+    }
+
+    private func subscribeAudio() -> (id: UUID, stream: AsyncStream<Data>) {
+        let id = UUID()
+        var cont: AsyncStream<Data>.Continuation!
+        let stream = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(8)) { cont = $0 }
+        frameLock.lock()
+        audioContinuations[id] = cont
+        frameLock.unlock()
+        return (id, stream)
+    }
+
+    private func unsubscribeAudio(id: UUID) {
+        frameLock.lock()
+        audioContinuations.removeValue(forKey: id)
         frameLock.unlock()
     }
 
@@ -252,8 +287,8 @@ final class LocalAPIServer {
             }
         }
 
-        if header.lowercased().contains("upgrade: websocket") || header.lowercased().contains("sec-websocket-key") || path == "/v1/ws" || path == "/ws" {
-            handleWebSocketUpgrade(header: header, connection: connection)
+        if header.lowercased().contains("upgrade: websocket") || header.lowercased().contains("sec-websocket-key") || path == "/v1/ws" || path == "/ws" || path == "/v1/audio" || path == "/v1/ws/audio" {
+            handleWebSocketUpgrade(header: header, path: path, connection: connection)
             return
         }
 
@@ -317,6 +352,15 @@ final class LocalAPIServer {
             return (200, payload)
         }
 
+        if method == "GET" && (norm == "/v1/settings" || norm == "/settings") {
+            return (200, settingsPayload())
+        }
+
+        if method == "POST" && (norm == "/v1/settings" || norm == "/settings") {
+            let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            return applySettings(json)
+        }
+
         if method == "GET" && (norm == "/v1/docs" || norm == "/docs") {
             return (200, Self.docsPayload())
         }
@@ -369,7 +413,8 @@ final class LocalAPIServer {
         case ("POST", "/v1/tap"), ("POST", "/tap"):
             let x = json["x"] as? Double ?? 0.5
             let y = json["y"] as? Double ?? 0.5
-            await WorkflowPlayer.shared.runOne(.tap(x: x, y: y), control: control, mode: mode)
+            let jitter = json["jitter"] as? Double
+            await WorkflowPlayer.shared.runOne(.tap(x: x, y: y, jitter: jitter), control: control, mode: mode)
             return (200, ["ok": true, "action": "tap", "x": x, "y": y])
 
         case ("POST", "/v1/swipe"), ("POST", "/swipe"):
@@ -565,6 +610,56 @@ final class LocalAPIServer {
         return path
     }
 
+    private func settingsPayload() -> [String: Any] {
+        let fr = MirrorUESettings.frameRate
+        let kb = MirrorUESettings.keyboardMode
+        let land = MirrorUESettings.landscapeHome
+        return [
+            "ok": true,
+            "settings": [
+                "frameRate": fr.rawValue,
+                "keyboard": kb.rawValue,
+                "landscape": land.rawValue,
+                "showTouches": MirrorUESettings.showTouches,
+                "playAudio": MirrorUESettings.playAudio,
+                "softKeyboard": MirrorUESettings.softKeyboard,
+            ],
+            "options": [
+                "frameRate": MirrorUESettings.FrameRate.allCases.map { ["value": $0.rawValue, "title": $0.title] },
+                "keyboard": MirrorUESettings.KeyboardMode.allCases.map { ["value": $0.rawValue, "title": $0.title] },
+                "landscape": MirrorUESettings.LandscapeHome.allCases.map { ["value": $0.rawValue, "title": $0.title] },
+            ],
+        ]
+    }
+
+    private func applySettings(_ json: [String: Any]) -> (status: Int, json: [String: Any]) {
+        var captureChanged = false
+        if let raw = json["frameRate"] as? Int, let mode = MirrorUESettings.FrameRate(rawValue: raw) {
+            MirrorUESettings.frameRate = mode
+            captureChanged = true
+        }
+        if let raw = json["keyboard"] as? String, let mode = MirrorUESettings.KeyboardMode(rawValue: raw) {
+            MirrorUESettings.keyboardMode = mode
+        }
+        if let raw = json["landscape"] as? String, let mode = MirrorUESettings.LandscapeHome(rawValue: raw) {
+            MirrorUESettings.landscapeHome = mode
+        }
+        if let raw = json["showTouches"] as? Bool {
+            MirrorUESettings.showTouches = raw
+        }
+        if let raw = json["playAudio"] as? Bool {
+            MirrorUESettings.playAudio = raw
+        }
+        if let raw = json["softKeyboard"] as? Bool {
+            MirrorUESettings.softKeyboard = raw
+        }
+        MirrorUESettings.applyToEnvironment()
+        onSettingsApplied?(captureChanged)
+        var payload = settingsPayload()
+        payload["applied"] = true
+        return (200, payload)
+    }
+
     private static func helpPayload() -> [String: Any] {
         [
             "ok": true,
@@ -580,6 +675,7 @@ final class LocalAPIServer {
             "endpoints": [
                 "GET  /v1/vision/frame",
                 "POST /v1/control/*",
+                "WS   /v1/audio (s16le PCM, 48 kHz stereo)",
             ],
             "legacy": [
                 "/v1/frame", "/v1/tap", "/v1/home", "/v1/open", "/v1/do",
@@ -655,7 +751,7 @@ final class LocalAPIServer {
         }
     }
 
-    private func handleWebSocketUpgrade(header: String, connection: NWConnection) {
+    private func handleWebSocketUpgrade(header: String, path: String, connection: NWConnection) {
         var clientKey = ""
         for line in header.split(separator: "\r\n") {
             let parts = line.split(separator: ":", maxSplits: 1)
@@ -679,17 +775,33 @@ final class LocalAPIServer {
             if err != nil { connection.cancel() }
         })
 
+        let isAudio = path == "/v1/audio" || path == "/v1/ws/audio" || path == "/audio"
         let isJPEG = header.contains("codec=jpeg")
-        let isH264 = !isJPEG
+        let isH264 = !isJPEG && !isAudio
 
         Task { [weak self] in
             guard let self else { return }
-            if isH264 {
+            if isAudio {
+                // Phone system audio: raw s16le PCM, 48 kHz, stereo.
+                let (subId, stream) = self.subscribeAudio()
+                defer { self.unsubscribeAudio(id: subId) }
+                for await chunk in stream {
+                    guard connection.state == .ready else { break }
+                    connection.send(
+                        content: Self.makeWSBinaryFrame(chunk),
+                        completion: .contentProcessed { err in if err != nil { connection.cancel() } }
+                    )
+                }
+            } else if isH264 {
+                // Request the IDR before subscribing so no delta encoded
+                // before the forced keyframe can slip into this stream.
+                H264StreamEncoder.shared.requestKeyframe()
                 let (subId, frameStream) = self.subscribeH264Frames()
                 defer { self.unsubscribeH264Frames(id: subId) }
 
-                H264StreamEncoder.shared.requestKeyframe()
+                var sentKeyframe = false
                 if let keyframe = H264StreamEncoder.shared.latestKeyframePacket {
+                    sentKeyframe = true
                     connection.send(content: Self.makeWSBinaryFrame(keyframe), completion: .contentProcessed { err in
                         if err != nil { connection.cancel() }
                     })
@@ -697,6 +809,10 @@ final class LocalAPIServer {
 
                 for await packet in frameStream {
                     guard connection.state == .ready else { break }
+                    if !sentKeyframe {
+                        guard packet.first == 0x01 else { continue }
+                        sentKeyframe = true
+                    }
                     connection.send(
                         content: Self.makeWSBinaryFrame(packet),
                         completion: .contentProcessed { err in if err != nil { connection.cancel() } }
@@ -1141,12 +1257,46 @@ final class LocalAPIServer {
             background: #007aff;
             border-color: #007aff;
           }
+          .setting-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 8px;
+            font-size: 12px;
+            color: rgba(255,255,255,0.8);
+          }
+          .setting-row select {
+            flex: 0 0 56%;
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.15);
+            border-radius: 8px;
+            color: #fff;
+            padding: 4px 8px;
+            font-size: 12px;
+          }
+          .setting-row select option { background: #1c1c1e; color: #fff; }
+          .setting-check {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            color: rgba(255,255,255,0.8);
+            margin-top: 4px;
+          }
+          .settings-status {
+            font-size: 11px;
+            color: #30d158;
+            min-height: 14px;
+            margin-top: 4px;
+          }
         </style>
         </head>
         <body>
           <header class="header" role="banner">
             <h1 class="title"><span>📱</span> MirrorUE Web Studio</h1>
             <div style="display:flex;gap:6px;align-items:center;">
+              <button class="codec-btn" id="btn-audio" onclick="toggleAudio()" title="Phone audio — click to enable">🔇 Audio</button>
               <button class="codec-btn" id="btn-h264" onclick="setCodec('h264')" title="H.264 Hardware Streaming">⚡ H.264 HW</button>
               <button class="codec-btn" id="btn-jpeg" onclick="setCodec('jpeg')" title="Direct JPEG Streaming">🎨 JPEG</button>
               <div class="status-pill" role="status" aria-live="polite"><div class="status-dot"></div><span id="fps-label">LIVE STREAM</span></div>
@@ -1175,6 +1325,17 @@ final class LocalAPIServer {
                   <input type="text" id="typeInput" placeholder="Enter text to type..." aria-label="Text to type" onkeydown="if(event.key==='Enter')typeText()">
                   <button class="action-btn" onclick="typeText()" aria-label="Send Text">Send</button>
                 </div>
+              </div>
+
+              <div class="panel-card">
+                <h2 class="panel-title">⚙️ Mirror Settings</h2>
+                <div class="setting-row"><label for="set-frameRate">Frame rate</label><select id="set-frameRate" onchange="applySettings()"></select></div>
+                <div class="setting-row"><label for="set-keyboard">iPhone keyboard</label><select id="set-keyboard" onchange="applySettings()"></select></div>
+                <div class="setting-row"><label for="set-landscape">Landscape touch</label><select id="set-landscape" onchange="applySettings()"></select></div>
+                <label class="setting-check"><input type="checkbox" id="set-showTouches" onchange="applySettings()"> Show touches</label>
+                <label class="setting-check"><input type="checkbox" id="set-playAudio" onchange="applySettings()"> Play audio on this Mac</label>
+                <label class="setting-check"><input type="checkbox" id="set-softKeyboard" onchange="applySettings()"> Keep on-screen keyboard (handwriting / pinyin)</label>
+                <div class="settings-status" id="settings-status"></div>
               </div>
 
               <div class="panel-card">
@@ -1213,6 +1374,7 @@ final class LocalAPIServer {
             let decoder = null;
             let activeCodec = new URLSearchParams(location.search).get('codec') || (hasWebCodecs ? 'h264' : 'jpeg');
             let framesReceived = 0;
+            let awaitingKey = true;
 
             function updateCodecButtons() {
               const bH264 = document.getElementById('btn-h264');
@@ -1266,6 +1428,7 @@ final class LocalAPIServer {
                 },
                 error: (err) => {
                   console.error('WebCodecs decoder error:', err);
+                  awaitingKey = true;
                   sendControl({ action: 'keyframe' });
                 }
               });
@@ -1275,6 +1438,7 @@ final class LocalAPIServer {
                 optimizeForLatency: true,
                 hardwareAcceleration: 'prefer-hardware'
               });
+              awaitingKey = true;
             }
 
             let decodingJPEG = false;
@@ -1311,6 +1475,7 @@ final class LocalAPIServer {
               ws = new WebSocket(targetUrl);
               ws.binaryType = 'arraybuffer';
               framesReceived = 0;
+              awaitingKey = true;
 
               // Automatic fallback if H.264 is unparseable on this browser
               if (activeCodec === 'h264') {
@@ -1338,6 +1503,12 @@ final class LocalAPIServer {
                   const view = new Uint8Array(buffer);
                   if (view.length >= 2) {
                     const isKey = view[0] === 0x01;
+                    // Wait for a keyframe after open/reconfigure: a delta fed
+                    // before an IDR only throws inside decode().
+                    if (awaitingKey && !isKey) {
+                      return;
+                    }
+                    awaitingKey = false;
                     const nalData = buffer.slice(1);
                     try {
                       decoder.decode(new EncodedVideoChunk({
@@ -1347,6 +1518,7 @@ final class LocalAPIServer {
                       }));
                       return;
                     } catch (err) {
+                      awaitingKey = true;
                       console.warn('Decode chunk error, requesting keyframe:', err);
                       sendControl({ action: 'keyframe' });
                     }
@@ -1369,7 +1541,126 @@ final class LocalAPIServer {
 
               ws.onerror = (err) => console.error('WS Error:', err);
             }
+            // ─── Phone audio: s16le 48 kHz stereo PCM over /v1/audio WebSocket ───
+            let audioWs = null;
+            let audioCtx = null;
+            let audioEnabled = false;
+            let nextAudioTime = 0;
+
+            function decodeAudioPCM(buffer) {
+              if (!audioCtx) return;
+              const samples = new Int16Array(buffer);
+              const frames = samples.length >> 1;
+              if (frames <= 0) return;
+              const ab = audioCtx.createBuffer(2, frames, 48000);
+              const l = ab.getChannelData(0), r = ab.getChannelData(1);
+              for (let i = 0; i < frames; i++) {
+                l[i] = samples[i * 2] / 32768;
+                r[i] = samples[i * 2 + 1] / 32768;
+              }
+              const src = audioCtx.createBufferSource();
+              src.buffer = ab;
+              src.connect(audioCtx.destination);
+              const now = audioCtx.currentTime;
+              if (nextAudioTime < now + 0.02 || nextAudioTime > now + 0.6) nextAudioTime = now + 0.06;
+              src.start(nextAudioTime);
+              nextAudioTime += frames / 48000;
+            }
+
+            function connectAudio() {
+              if (!audioEnabled) return;
+              if (audioWs && (audioWs.readyState === WebSocket.OPEN || audioWs.readyState === WebSocket.CONNECTING)) return;
+              const url = wsProtocol + '//' + location.host + '/v1/audio';
+              audioWs = new WebSocket(url);
+              audioWs.binaryType = 'arraybuffer';
+              audioWs.onmessage = (e) => {
+                if (e.data instanceof ArrayBuffer) decodeAudioPCM(e.data);
+              };
+              audioWs.onclose = () => {
+                audioWs = null;
+                if (audioEnabled) setTimeout(connectAudio, 800);
+              };
+              audioWs.onerror = () => {};
+            }
+
+            function toggleAudio() {
+              audioEnabled = !audioEnabled;
+              const btn = document.getElementById('btn-audio');
+              if (audioEnabled) {
+                if (!audioCtx) {
+                  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+                }
+                audioCtx.resume();
+                nextAudioTime = 0;
+                connectAudio();
+                if (btn) { btn.textContent = '🔊 Audio'; btn.classList.add('active'); }
+              } else {
+                if (audioWs) { try { audioWs.close(); } catch (e) {} audioWs = null; }
+                if (audioCtx) audioCtx.suspend();
+                if (btn) { btn.textContent = '🔇 Audio'; btn.classList.remove('active'); }
+              }
+            }
+
+            function renderSettings(settings, options) {
+              if (!settings || !options) return;
+              const fill = (id, list, value) => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                el.innerHTML = '';
+                for (const item of list) {
+                  const o = document.createElement('option');
+                  o.value = String(item.value);
+                  o.textContent = item.title;
+                  if (String(item.value) === String(value)) o.selected = true;
+                  el.appendChild(o);
+                }
+              };
+              fill('set-frameRate', options.frameRate || [], settings.frameRate);
+              fill('set-keyboard', options.keyboard || [], settings.keyboard);
+              fill('set-landscape', options.landscape || [], settings.landscape);
+              const cb = document.getElementById('set-showTouches');
+              if (cb) cb.checked = !!settings.showTouches;
+              const pa = document.getElementById('set-playAudio');
+              if (pa) pa.checked = !!settings.playAudio;
+              const sk = document.getElementById('set-softKeyboard');
+              if (sk) sk.checked = !!settings.softKeyboard;
+            }
+
+            function loadSettings() {
+              fetch('/v1/settings').then(r => r.json()).then(d => {
+                if (d && d.settings && d.options) renderSettings(d.settings, d.options);
+              }).catch(err => console.warn('settings load failed', err));
+            }
+
+            function applySettings() {
+              const frameEl = document.getElementById('set-frameRate');
+              const kbEl = document.getElementById('set-keyboard');
+              const landEl = document.getElementById('set-landscape');
+              const cb = document.getElementById('set-showTouches');
+              const pa = document.getElementById('set-playAudio');
+              const sk = document.getElementById('set-softKeyboard');
+              const body = {};
+              if (frameEl) body.frameRate = Number(frameEl.value);
+              if (kbEl) body.keyboard = kbEl.value;
+              if (landEl) body.landscape = landEl.value;
+              if (cb) body.showTouches = cb.checked;
+              if (pa) body.playAudio = pa.checked;
+              if (sk) body.softKeyboard = sk.checked;
+              fetch('/v1/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body)
+              }).then(r => r.json()).then(d => {
+                if (d && d.settings && d.options) renderSettings(d.settings, d.options);
+                const st = document.getElementById('settings-status');
+                if (st) { st.textContent = 'saved'; setTimeout(() => { st.textContent = ''; }, 1500); }
+              }).catch(err => console.warn('settings apply failed', err));
+            }
+
+            const portLabel = document.getElementById('stat-port');
+            if (portLabel) portLabel.textContent = location.port || '80';
             connectWebSocket();
+            loadSettings();
 
             // ─── Single-Touch Precision Tracker (Zero Ghosting / Multi-Touch) ──────
             let canvasPointCache = { x: 0.5, y: 0.5, localX: 0, localY: 0 };

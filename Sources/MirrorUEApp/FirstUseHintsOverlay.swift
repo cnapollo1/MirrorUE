@@ -65,6 +65,7 @@ final class FirstUseHintsOverlay: NSView {
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(close))
+        click.delegate = self
         addGestureRecognizer(click)
     }
 
@@ -94,5 +95,11 @@ final class FirstUseHintsOverlay: NSView {
             self?.removeFromSuperview()
             self?.onDismiss?()
         })
+    }
+}
+
+extension FirstUseHintsOverlay: NSGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

@@ -7,19 +7,32 @@ public final class TunnelSession: @unchecked Sendable {
     public let httpPort: Int
     public let controlBaseURL: URL
     public private(set) var rsdSession: RsdSession?
+    /// Explicit link override ("usb" or "wifi"); nil = env MIRRORUE_TRANSPORT or device connection type.
+    public var transportOverride: String?
     private var process: Process?
     private var logPipe: Pipe?
 
     public init(device: DeviceInfo, httpPort: Int = 8080) {
         self.device = device
         self.httpPort = httpPort
-        self.controlBaseURL = URL(string: "http://127.0.0.1:\(httpPort)")!
+        self.controlBaseURL = URL(string: "http://127.0.0.1:\(httpPort + 1)")!
+    }
+
+    /// A candidate may be the engine executable itself or a PyInstaller onedir
+    /// bundle directory containing `MirrorUEEngine`.
+    private static func resolveExecutable(_ url: URL) -> URL? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return nil
+        }
+        let candidate = isDir.boolValue ? url.appendingPathComponent("MirrorUEEngine") : url
+        return FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil
     }
 
     public static func resolveEngine() -> URL? {
         if let p = ProcessInfo.processInfo.environment["MIRRORUE_ENGINE"],
-           FileManager.default.isExecutableFile(atPath: p) {
-            return URL(fileURLWithPath: p)
+           let exe = resolveExecutable(URL(fileURLWithPath: p)) {
+            return exe
         }
         var candidates: [URL] = [
             Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/MirrorUEEngine"),
@@ -38,7 +51,7 @@ public final class TunnelSession: @unchecked Sendable {
         candidates.append(cwd.appendingPathComponent("bin/MirrorUEEngine"))
         candidates.append(cwd.deletingLastPathComponent().appendingPathComponent("bin/MirrorUEEngine"))
         for c in candidates {
-            if FileManager.default.isExecutableFile(atPath: c.path) { return c }
+            if let exe = resolveExecutable(c) { return exe }
         }
         return nil
     }
@@ -50,7 +63,14 @@ public final class TunnelSession: @unchecked Sendable {
         // Only kill orphan engine daemons on httpPort+1, never kill current app PID on httpPort
         _ = shell("lsof -tiTCP:\(httpPort + 1) -sTCP:LISTEN 2>/dev/null | xargs kill 2>/dev/null")
 
-        let transport = device.connectionType == "USB" ? "usb" : "wifi"
+        let forcedTransport = transportOverride?.lowercased()
+            ?? ProcessInfo.processInfo.environment["MIRRORUE_TRANSPORT"]?.lowercased()
+        let transport: String
+        if forcedTransport == "wifi" || forcedTransport == "usb" {
+            transport = forcedTransport!
+        } else {
+            transport = device.connectionType == "USB" ? "usb" : "wifi"
+        }
         let p = Process()
         let isScript = engine.pathExtension == "py" || engine.pathExtension == "sh" || isShebang(engine)
         if isScript {
@@ -72,6 +92,14 @@ public final class TunnelSession: @unchecked Sendable {
         env["MIRRORUE_VIDEO_TRANSPORT"] = "unix"
         env["MIRRORUE_PUSH"] = env["MIRRORUE_PUSH"] ?? "rgba"
         env["MIRRORUE_RCTL"] = env["MIRRORUE_RCTL"] ?? "1"
+        env["MIRRORUE_HID_SOCK"] = InstancePaths.hidSocket(for: httpPort)
+        env["MIRRORUE_VIDEO_SOCK"] = InstancePaths.videoSocket(for: httpPort)
+        env["MIRRORUE_VIDEO_SHM"] = InstancePaths.videoSHM(for: httpPort)
+        env["MIRRORUE_AUDIO_SOCK"] = InstancePaths.audioSocket(for: httpPort)
+        env["MIRRORUE_RSD_META"] = InstancePaths.rsdMeta(for: httpPort)
+        if transport == "wifi" {
+            env["MIRRORUE_DISPLAY_STREAM"] = env["MIRRORUE_DISPLAY_STREAM"] ?? "1"
+        }
         p.environment = env
         let pipe = Pipe()
         p.standardOutput = pipe
@@ -104,7 +132,10 @@ public final class TunnelSession: @unchecked Sendable {
             do {
                 let (_, resp) = try await URLSession.shared.data(from: url)
                 if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                    rsdSession = await CoreDeviceBridge.waitForSession(timeout: 5)
+                    rsdSession = await CoreDeviceBridge.waitForSession(
+                        path: InstancePaths.rsdMeta(for: httpPort),
+                        timeout: 10
+                    )
                     return
                 }
             } catch {}

@@ -3,7 +3,8 @@ import DeviceKit
 
 /// Startup panel: list USB iPhones and let the user pick one.
 final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate {
-    var onSelect: ((DeviceInfo) -> Void)?
+    /// Called with the picked device and the link to use: "usb" or "wifi".
+    var onSelect: ((DeviceInfo, String) -> Void)?
 
     private let effect = NSVisualEffectView()
     private let titleIcon = NSImageView()
@@ -14,6 +15,9 @@ final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate
     private let table = NSTableView()
     private let refreshButton = NSButton()
     private let connectButton = NSButton()
+    private let transportLabel = NSTextField(labelWithString: "Link")
+    private let transportControl = NSSegmentedControl(
+        labels: ["USB", "Wi‑Fi"], trackingMode: .selectOne, target: nil, action: nil)
     private let emptyLabel = NSTextField(wrappingLabelWithString:
         "No USB iPhone found — plug in, unlock, and tap Trust This Mac on the phone.")
 
@@ -114,10 +118,29 @@ final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate
         buttons.distribution = .fillEqually
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
+        transportLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        transportLabel.textColor = .secondaryLabelColor
+        transportLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        transportControl.selectedSegment = 0
+        transportControl.segmentStyle = .rounded
+        transportControl.controlSize = .small
+        transportControl.target = self
+        transportControl.action = #selector(transportChanged)
+        transportControl.toolTip = "USB: cable capture (CMIO). Wi‑Fi: CoreDevice stream over Wi‑Fi (iOS 27+)."
+        transportControl.translatesAutoresizingMaskIntoConstraints = false
+
+        let transportRow = NSStackView(views: [transportLabel, transportControl])
+        transportRow.orientation = .horizontal
+        transportRow.spacing = 8
+        transportRow.alignment = .centerY
+        transportRow.translatesAutoresizingMaskIntoConstraints = false
+
         effect.addSubview(titleRow)
         effect.addSubview(hintLabel)
         effect.addSubview(scroll)
         effect.addSubview(emptyLabel)
+        effect.addSubview(transportRow)
         effect.addSubview(buttons)
 
         let panelW = effect.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.9)
@@ -136,7 +159,7 @@ final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate
             effect.widthAnchor.constraint(lessThanOrEqualToConstant: 520),
             effect.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
             panelH,
-            effect.heightAnchor.constraint(lessThanOrEqualToConstant: 440),
+            effect.heightAnchor.constraint(lessThanOrEqualToConstant: 480),
             effect.heightAnchor.constraint(greaterThanOrEqualToConstant: 300),
 
             rim.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
@@ -154,7 +177,11 @@ final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate
             scroll.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 14),
             scroll.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
             scroll.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
-            scroll.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -14),
+            scroll.bottomAnchor.constraint(equalTo: transportRow.topAnchor, constant: -12),
+
+            transportRow.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 16),
+            transportRow.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -16),
+            transportRow.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -10),
 
             emptyLabel.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 12),
             emptyLabel.trailingAnchor.constraint(equalTo: scroll.trailingAnchor, constant: -12),
@@ -207,10 +234,17 @@ final class DevicePickerView: NSView, NSTableViewDataSource, NSTableViewDelegate
         }
     }
 
+    @objc private func transportChanged() {
+        let wifi = transportControl.selectedSegment == 1
+        hintLabel.stringValue = wifi
+            ? "Wi‑Fi link: unlock the phone and keep it on this Mac’s Wi‑Fi network (iOS 27+ for video). The USB cable may stay plugged for pairing."
+            : "Connect a trusted USB cable, unlock the phone, then choose a device."
+    }
+
     @objc private func connectClicked() {
         guard let device = selectedDevice() else { return }
         stopPolling()
-        onSelect?(device)
+        onSelect?(device, transportControl.selectedSegment == 1 ? "wifi" : "usb")
     }
 
     private func selectedDevice() -> DeviceInfo? {

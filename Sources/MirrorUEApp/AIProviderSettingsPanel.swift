@@ -298,6 +298,7 @@ final class AIProviderSettingsPanel: NSView, NSTextFieldDelegate {
 
         if presentationStyle == .overlay {
             let click = NSClickGestureRecognizer(target: self, action: #selector(backdropClicked(_:)))
+            click.delegate = self
             addGestureRecognizer(click)
         }
     }
@@ -623,5 +624,11 @@ final class AIProviderSettingsPanel: NSView, NSTextFieldDelegate {
         }
         let port = components.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
         return "\(scheme)://\(host):\(port)"
+    }
+}
+
+extension AIProviderSettingsPanel: NSGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

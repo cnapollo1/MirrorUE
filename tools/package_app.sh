@@ -34,7 +34,7 @@ if [[ "${MIRRORUE_SKIP_BUILD:-0}" != "1" ]]; then
   ./tools/build_engine.sh
 else
   echo "==> Skipping build (MIRRORUE_SKIP_BUILD=1)"
-  test -x "$ROOT/bin/MirrorUE" && test -x "$ROOT/bin/MirrorUEEngine"
+  test -x "$ROOT/bin/MirrorUE" && (test -x "$ROOT/bin/MirrorUEEngine/MirrorUEEngine" || test -x "$ROOT/bin/MirrorUEEngine")
 fi
 
 # Detect Apple Code Signing Identity
@@ -81,15 +81,22 @@ if [[ -f "$ROOT/bin/MirrorUE" ]]; then
 elif [[ -f "$ROOT/bin/MirrorUEApp" ]]; then
   cp -f "$ROOT/bin/MirrorUEApp" "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUE"
 fi
-cp -f "$ROOT/bin/MirrorUEEngine" "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
-chmod +x "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUE" "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
+if [[ -d "$ROOT/bin/MirrorUEEngine" ]]; then
+  rm -rf "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
+  cp -R "$ROOT/bin/MirrorUEEngine" "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
+  ENGINE_EXE="$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine/MirrorUEEngine"
+else
+  cp -f "$ROOT/bin/MirrorUEEngine" "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
+  ENGINE_EXE="$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine"
+fi
+chmod +x "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUE" "$ENGINE_EXE"
 
 if [[ -f "$ROOT/dist/AppIcon.icns" ]]; then
   cp -f "$ROOT/dist/AppIcon.icns" "$STAGE_DIR/MirrorUE.app/Contents/Resources/AppIcon.icns"
 fi
 
 # Sign binaries with Hardened Runtime & Apple Identity
-codesign --force --sign "$SIGN_IDENTITY" --options runtime "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine" 2>/dev/null || codesign --force --sign - "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUEEngine" 2>/dev/null || true
+codesign --force --sign "$SIGN_IDENTITY" --options runtime "$ENGINE_EXE" 2>/dev/null || codesign --force --sign - "$ENGINE_EXE" 2>/dev/null || true
 codesign --force --sign "$SIGN_IDENTITY" --options runtime "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUE" 2>/dev/null || codesign --force --sign - "$STAGE_DIR/MirrorUE.app/Contents/MacOS/MirrorUE" 2>/dev/null || true
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements "$ROOT/MirrorUE.entitlements" "$STAGE_DIR/MirrorUE.app" 2>/dev/null || codesign --force --sign - --entitlements "$ROOT/MirrorUE.entitlements" "$STAGE_DIR/MirrorUE.app" 2>/dev/null || true
 

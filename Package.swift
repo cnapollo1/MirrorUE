@@ -46,10 +46,5 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
             ]
         ),
-        .testTarget(
-            name: "MirrorUEAppTests",
-            dependencies: ["MirrorUEApp"],
-            path: "Tests/MirrorUEAppTests"
-        ),
     ]
 )

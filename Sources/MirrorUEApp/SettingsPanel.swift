@@ -11,6 +11,8 @@ final class SettingsPanel: NSView {
     private let kbPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let landPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private var touchesCheck: NSButton!
+    private var audioCheck: NSButton!
+    private var softKbCheck: NSButton!
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -47,6 +49,19 @@ final class SettingsPanel: NSView {
         touches.translatesAutoresizingMaskIntoConstraints = false
         self.touchesCheck = touches
         form.addArrangedSubview(touches)
+
+        let audio = NSButton(checkboxWithTitle: "Play audio on this Mac", target: nil, action: nil)
+        audio.state = MirrorUESettings.playAudio ? .on : .off
+        audio.translatesAutoresizingMaskIntoConstraints = false
+        self.audioCheck = audio
+        form.addArrangedSubview(audio)
+
+        let softKb = NSButton(checkboxWithTitle: "Keep on-screen keyboard (handwriting / pinyin)", target: nil, action: nil)
+        softKb.state = MirrorUESettings.softKeyboard ? .on : .off
+        softKb.translatesAutoresizingMaskIntoConstraints = false
+        softKb.toolTip = "Don't register a HID keyboard so iOS can show its on-screen keyboard (handwriting). HID typing / Cmd+V will hide it again."
+        self.softKbCheck = softKb
+        form.addArrangedSubview(softKb)
 
         for mode in MirrorUESettings.FrameRate.allCases {
             fpsPopup.addItem(withTitle: mode.title)
@@ -105,6 +120,7 @@ final class SettingsPanel: NSView {
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(backdropClicked(_:)))
+        click.delegate = self
         addGestureRecognizer(click)
     }
 
@@ -151,6 +167,8 @@ final class SettingsPanel: NSView {
             MirrorUESettings.landscapeHome = mode
         }
         MirrorUESettings.showTouches = touchesCheck.state == .on
+        MirrorUESettings.playAudio = audioCheck.state == .on
+        MirrorUESettings.softKeyboard = softKbCheck.state == .on
         MirrorUESettings.applyToEnvironment()
         onApply?()
         onClose?()
@@ -161,5 +179,13 @@ final class SettingsPanel: NSView {
     @objc private func backdropClicked(_ gr: NSClickGestureRecognizer) {
         let p = gr.location(in: self)
         if !effect.frame.contains(p) { onClose?() }
+    }
+}
+
+extension SettingsPanel: NSGestureRecognizerDelegate {
+    // Only recognize clicks on the dimmed backdrop; controls inside the card
+    // must receive their own mouse events (pop-ups, checkboxes, buttons).
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

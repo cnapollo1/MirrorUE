@@ -4,7 +4,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-if [[ ! -x "$ROOT/bin/MirrorUEEngine" ]]; then
+engine_bin() {
+  local root="$1"
+  if [[ -f "$root/bin/MirrorUEEngine/MirrorUEEngine" && -x "$root/bin/MirrorUEEngine/MirrorUEEngine" ]]; then
+    echo "$root/bin/MirrorUEEngine/MirrorUEEngine"
+  elif [[ -f "$root/bin/MirrorUEEngine" && -x "$root/bin/MirrorUEEngine" ]]; then
+    echo "$root/bin/MirrorUEEngine"
+  fi
+}
+
+if [[ -z "$(engine_bin "$ROOT")" ]]; then
   "$ROOT/tools/build_engine.sh"
 fi
 
@@ -26,5 +35,5 @@ elif [[ ! -x "$ROOT/bin/MirrorUE" ]]; then
   "$ROOT/tools/build_engine.sh"
 fi
 
-export MIRRORUE_ENGINE="${MIRRORUE_ENGINE:-$ROOT/bin/MirrorUEEngine}"
+export MIRRORUE_ENGINE="${MIRRORUE_ENGINE:-$(engine_bin "$ROOT")}"
 exec "$ROOT/bin/MirrorUE" "$@"

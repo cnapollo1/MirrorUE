@@ -174,20 +174,17 @@ final class H264StreamEncoder {
                                           dataPointerOut: &dataPtr) == noErr,
               let dataPtr = dataPtr else { return }
 
+        let rawBytes = UnsafeRawPointer(dataPtr).assumingMemoryBound(to: UInt8.self)
         var offset = 0
         while offset + 4 <= totalLen {
-            let b0 = UInt32(bitPattern: Int32(dataPtr[offset]))
-            let b1 = UInt32(bitPattern: Int32(dataPtr[offset+1]))
-            let b2 = UInt32(bitPattern: Int32(dataPtr[offset+2]))
-            let b3 = UInt32(bitPattern: Int32(dataPtr[offset+3]))
-            let nalLen = Int((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+            let nalLen = Int(
+                UInt32(rawBytes[offset]) << 24 | UInt32(rawBytes[offset + 1]) << 16
+                    | UInt32(rawBytes[offset + 2]) << 8 | UInt32(rawBytes[offset + 3])
+            )
             offset += 4
             guard nalLen > 0, offset + nalLen <= totalLen else { break }
             annexB.append(contentsOf: startCode)
-            let nalPtr = dataPtr.advanced(by: offset)
-            nalPtr.withMemoryRebound(to: UInt8.self, capacity: nalLen) { p in
-                annexB.append(p, count: nalLen)
-            }
+            annexB.append(rawBytes.advanced(by: offset), count: nalLen)
             offset += nalLen
         }
 

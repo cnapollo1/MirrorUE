@@ -79,6 +79,7 @@ final class PerformancePanel: NSView {
         refresh()
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(backdrop(_:)))
+        click.delegate = self
         addGestureRecognizer(click)
     }
 
@@ -159,5 +160,11 @@ struct DiagnosticsReport {
     static func macVersion() -> String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+}
+
+extension PerformancePanel: NSGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

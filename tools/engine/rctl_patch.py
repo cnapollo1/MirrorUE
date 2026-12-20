@@ -92,6 +92,7 @@ async def _udp_recv_with_rctl(vnc: Any, transport: Any, orig) -> None:
         if last_seq is not None and seq != ((last_seq + 1) & 0xFFFF):
             fu_buffer.clear()
             au_corrupt = True
+            vnc._rtp_seq_gaps = getattr(vnc, "_rtp_seq_gaps", 0) + 1  # type: ignore[attr-defined]
         if last_seq is None or ((seq - last_seq) & 0xFFFF) < 0x8000:
             last_seq = seq
 
@@ -108,7 +109,7 @@ async def _udp_recv_with_rctl(vnc: Any, transport: Any, orig) -> None:
                 vnc._rps_tracker.feed_sps(cached_sps)
             elif nt == vs._HEVC_NAL_PPS:
                 cached_pps = bytes(nal)
-            elif vs._is_key_nal(nt):
+            elif vs.is_key_nal(nt):
                 au_is_key = True
             current_au.append(nal)
 
@@ -182,6 +183,8 @@ async def _udp_recv_with_rctl(vnc: Any, transport: Any, orig) -> None:
                             vnc._idr_observed = True
             current_au = []
             au_is_key = False
+            if au_corrupt:
+                vnc._rtp_au_dropped = getattr(vnc, "_rtp_au_dropped", 0) + 1  # type: ignore[attr-defined]
             au_corrupt = False
 
 

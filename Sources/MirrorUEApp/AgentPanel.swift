@@ -217,6 +217,7 @@ final class AgentPanel: NSView {
         ])
 
         let click = NSClickGestureRecognizer(target: self, action: #selector(backdropClicked(_:)))
+        click.delegate = self
         addGestureRecognizer(click)
         backdropRecognizer = click
     }
@@ -371,5 +372,11 @@ final class AgentPanel: NSView {
         guard !embedded else { return }
         let point = gesture.location(in: self)
         if !effect.frame.contains(point) { closeClicked() }
+    }
+}
+
+extension AgentPanel: NSGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
+        !effect.frame.contains(convert(event.locationInWindow, from: nil))
     }
 }

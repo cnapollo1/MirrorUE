@@ -5,13 +5,24 @@ public struct RsdSession: Sendable {
     public let host: String
     public let hidSocketPath: String
     public let videoSocketPath: String
+    public let audioSocketPath: String
+    /// True when the engine streams video itself (CoreDevice display stream).
+    public let displayStreamAvailable: Bool
 
     public static let defaultMetaPath = "/tmp/mirrorue_rsd.json"
 
-    public init(host: String, hidSocketPath: String, videoSocketPath: String) {
+    public init(
+        host: String,
+        hidSocketPath: String,
+        videoSocketPath: String,
+        audioSocketPath: String = "/tmp/mirrorue_audio.sock",
+        displayStreamAvailable: Bool = true
+    ) {
         self.host = host
         self.hidSocketPath = hidSocketPath
         self.videoSocketPath = videoSocketPath
+        self.audioSocketPath = audioSocketPath
+        self.displayStreamAvailable = displayStreamAvailable
     }
 }
 
@@ -32,7 +43,9 @@ public enum CoreDeviceBridge {
         return RsdSession(
             host: host,
             hidSocketPath: (obj["hid_socket"] as? String) ?? "/tmp/mirrorue_hid.sock",
-            videoSocketPath: (obj["video_socket"] as? String) ?? "/tmp/mirrorue_video.sock"
+            videoSocketPath: (obj["video_socket"] as? String) ?? "/tmp/mirrorue_video.sock",
+            audioSocketPath: (obj["audio_socket"] as? String) ?? "/tmp/mirrorue_audio.sock",
+            displayStreamAvailable: (obj["display_stream"] as? Bool) ?? true
         )
     }
 

@@ -41,9 +41,11 @@ struct WorkflowStep: Codable, Equatable {
     var mods: Int?
     var name: String?
     var ms: Int?
+    /// Multiplier for tap position jitter (1 = default human offset, 0 = exact).
+    var jitter: Double?
 
-    static func tap(x: Double, y: Double) -> WorkflowStep {
-        WorkflowStep(kind: .tap, x: x, y: y)
+    static func tap(x: Double, y: Double, jitter: Double? = nil) -> WorkflowStep {
+        WorkflowStep(kind: .tap, x: x, y: y, jitter: jitter)
     }
 
     static func swipe(x0: Double, y0: Double, x1: Double, y1: Double, ms: Int = 280) -> WorkflowStep {
@@ -72,12 +74,14 @@ struct WorkflowStep: Codable, Equatable {
         x1: Double? = nil, y1: Double? = nil,
         text: String? = nil,
         usage: Int? = nil, mods: Int? = nil,
-        name: String? = nil, ms: Int? = nil
+        name: String? = nil, ms: Int? = nil,
+        jitter: Double? = nil
     ) {
         self.kind = kind
         self.x = x; self.y = y; self.x1 = x1; self.y1 = y1
         self.text = text; self.usage = usage; self.mods = mods
         self.name = name; self.ms = ms
+        self.jitter = jitter
     }
 
     var summary: String {
@@ -504,12 +508,22 @@ final class WorkflowPlayer {
         try checkpoint(cancellable)
         if resetBefore {
             control.keyboardReset()
-            try await pause(60_000_000, cancellable: cancellable)
+            try await pause(humanPause(baseMs: 60, spread: 0.4), cancellable: cancellable)
+        }
+        var pendingPaste = ""
+        func flushPaste() async {
+            let chunk = pendingPaste
+            pendingPaste = ""
+            guard !chunk.isEmpty else { return }
+            await control.pasteText(chunk)
+            try? await pause(140_000_000, cancellable: false)
         }
         for ch in text {
             try checkpoint(cancellable)
             let glyph = String(ch)
-            if let chord = KeyboardTranslator.resolve(glyph, hostMods: 0) {
+            let isASCII = glyph.unicodeScalars.allSatisfy { $0.value < 0x80 }
+            if isASCII, let chord = KeyboardTranslator.resolve(glyph, hostMods: 0) {
+                await flushPaste()
                 try await sendKey(
                     usage: chord.usage,
                     character: glyph,
@@ -518,20 +532,14 @@ final class WorkflowPlayer {
                     cancellable: cancellable
                 )
             } else if KeyboardTranslator.pasteUnmapped {
-                for chord in KeyboardTranslator.pasteChords(glyph) {
-                    try await sendKey(
-                        usage: chord.usage,
-                        character: glyph,
-                        mods: chord.mods,
-                        control: control,
-                        cancellable: cancellable
-                    )
-                }
-                control.keyboardReset()
+                // Non-ASCII glyphs (CJK, emoji, …) have no HID usage: batch
+                // them into one device-pasteboard write + Cmd+V.
+                pendingPaste.append(ch)
             }
-            try await pause(55_000_000, cancellable: cancellable)
+            try await pause(humanPause(baseMs: 55, spread: 0.5), cancellable: cancellable)
         }
-        try await pause(120_000_000, cancellable: cancellable)
+        await flushPaste()
+        try await pause(humanPause(baseMs: 120, spread: 0.35), cancellable: cancellable)
     }
 
     @MainActor
@@ -544,7 +552,7 @@ final class WorkflowPlayer {
         try checkpoint(cancellable)
         if resetBefore {
             control.keyboardReset()
-            try await pause(60_000_000, cancellable: cancellable)
+            try await pause(humanPause(baseMs: 60, spread: 0.4), cancellable: cancellable)
         }
         for ch in text {
             try checkpoint(cancellable)
@@ -555,9 +563,9 @@ final class WorkflowPlayer {
                 control: control,
                 cancellable: cancellable
             )
-            try await pause(55_000_000, cancellable: cancellable)
+            try await pause(humanPause(baseMs: 55, spread: 0.5), cancellable: cancellable)
         }
-        try await pause(120_000_000, cancellable: cancellable)
+        try await pause(humanPause(baseMs: 120, spread: 0.35), cancellable: cancellable)
     }
 
     @MainActor
@@ -579,19 +587,25 @@ final class WorkflowPlayer {
                 try await pause(ms * 1_000_000, cancellable: cancellable)
             }
         case .tap:
-            let (x, y) = hid(step.x ?? 0.5, step.y ?? 0.5, mode: mode)
+            let (x0, y0) = hid(step.x ?? 0.5, step.y ?? 0.5, mode: mode)
+            // Humanised: tap lands near the target, never the exact same pixel.
+            let (x, y) = humanTapOffset(x0, y0, scale: step.jitter ?? 1)
             control.keyboardReset()
-            try await pause(40_000_000, cancellable: cancellable)
+            try await pause(humanPause(baseMs: 40, spread: 0.35), cancellable: cancellable)
             control.tap(x: x, y: y)
             let settle = latencyFallback == nil
-                ? 200
-                : WorkflowTiming.postTapSettle(fallback: latencyFallback)
-            try await pause(UInt64(settle) * 1_000_000, cancellable: cancellable)
+                ? humanPause(baseMs: 200, spread: 0.4)
+                : UInt64(WorkflowTiming.postTapSettle(fallback: latencyFallback)) * 1_000_000
+            try await pause(settle, cancellable: cancellable)
         case .swipe:
             let (x0, y0) = hid(step.x ?? 0.5, step.y ?? 0.5, mode: mode)
             let (x1, y1) = hid(step.x1 ?? 0.5, step.y1 ?? 0.5, mode: mode)
             let ms = max(120, step.ms ?? 280)
             let frames = max(6, ms / 16)
+            // Humanised pen path: slightly bowed quadratic Bézier + non-uniform
+            // speed (ease in/out, jittered, monotonic, ends exactly at x1/y1).
+            let (cx, cy) = strokeControlPoint(x0: x0, y0: y0, x1: x1, y1: y1)
+            var lastT = 0.0
             var releaseX = x0
             var releaseY = y0
             var gestureActive = true
@@ -604,14 +618,20 @@ final class WorkflowPlayer {
             }
             for i in 1...frames {
                 try checkpoint(cancellable)
-                let t = Double(i) / Double(frames)
-                let x = Int(Double(x0) + (Double(x1 - x0) * t))
-                let y = Int(Double(y0) + (Double(y1 - y0) * t))
+                let s = Double(i) / Double(frames)
+                let eased = s < 0.5 ? 2 * s * s : 1 - pow(-2 * s + 2, 2) / 2
+                let jitter = Double.random(in: -0.025...0.025) * sin(.pi * s)
+                var t = min(1, max(lastT, eased + jitter))
+                if i == frames { t = 1 }
+                lastT = t
+                let u = 1 - t
+                let x = Int(u * u * Double(x0) + 2 * u * t * Double(cx) + t * t * Double(x1))
+                let y = Int(u * u * Double(y0) + 2 * u * t * Double(cy) + t * t * Double(y1))
                 releaseX = x
                 releaseY = y
                 control.touch(type: "contact", x: x, y: y)
                 try await pause(
-                    UInt64(ms) * 1_000_000 / UInt64(frames),
+                    humanPause(baseMs: Double(ms) / Double(frames), spread: 0.35),
                     cancellable: cancellable
                 )
             }
@@ -620,9 +640,9 @@ final class WorkflowPlayer {
             control.touch(type: "release", x: x1, y: y1)
             gestureActive = false
             let settle = latencyFallback == nil
-                ? 200
-                : WorkflowTiming.postTapSettle(fallback: latencyFallback)
-            try await pause(UInt64(settle) * 1_000_000, cancellable: cancellable)
+                ? humanPause(baseMs: 200, spread: 0.4)
+                : UInt64(WorkflowTiming.postTapSettle(fallback: latencyFallback)) * 1_000_000
+            try await pause(settle, cancellable: cancellable)
         case .type:
             try await runType(
                 step.text ?? "",
@@ -697,6 +717,35 @@ final class WorkflowPlayer {
     private func hid(_ nx: Double, _ ny: Double, mode: TouchMap.Mode) -> (Int, Int) {
         let (hx, hy) = TouchMap.digitizerUV(nx: CGFloat(nx), ny: CGFloat(ny), mode: mode)
         return (TouchMap.quantize(hx), TouchMap.quantize(hy))
+    }
+
+    /// Random offset applied to tap targets (normalized UV, ≈ ±15–20 px on a
+    /// phone) so repeated taps never land on the exact same pixel.
+    private func humanTapOffset(_ x: Int, _ y: Int, scale: Double = 1) -> (Int, Int) {
+        let spreadX = 0.015 * scale, spreadY = 0.009 * scale
+        let nx = Double(x) / 65535.0 + Double.random(in: -spreadX...spreadX)
+        let ny = Double(y) / 65535.0 + Double.random(in: -spreadY...spreadY)
+        return (
+            TouchMap.quantize(CGFloat(min(1, max(0, nx)))),
+            TouchMap.quantize(CGFloat(min(1, max(0, ny))))
+        )
+    }
+
+    /// Human-ish pause: base ± spread (fraction), never below 1 ms; in ns.
+    private func humanPause(baseMs: Double, spread: Double = 0.3) -> UInt64 {
+        let ms = max(1, baseMs * (1 + Double.random(in: -spread...spread)))
+        return UInt64(ms * 1_000_000)
+    }
+
+    /// Control point for a slightly bowed quadratic Bézier stroke (UV 0…65535).
+    private func strokeControlPoint(x0: Int, y0: Int, x1: Int, y1: Int) -> (Int, Int) {
+        let dx = Double(x1 - x0), dy = Double(y1 - y0)
+        let len = max(1, (dx * dx + dy * dy).squareRoot())
+        let bow = Double.random(in: -0.15...0.15) * min(len, 20000)
+        let px = -dy / len, py = dx / len
+        let mx = (Double(x0) + Double(x1)) / 2 + px * bow
+        let my = (Double(y0) + Double(y1)) / 2 + py * bow
+        return (Int(min(65535, max(0, mx))), Int(min(65535, max(0, my))))
     }
 }
 

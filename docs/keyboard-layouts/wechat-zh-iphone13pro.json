@@ -1,0 +1,99 @@
+{
+  "name": "WeChat — 简体拼音(全键盘) + 简体手写",
+  "device": "iPhone 13 Pro",
+  "udid": "00008110-00094D9836E8401E",
+  "ios": "18.7.8",
+  "screen": { "width": 1170, "height": 2532 },
+  "measured": "2026-12-19",
+  "coordinateSpace": "MirrorUE /v1/frame?maxWidth=500 (500x1083) -> normalized 0..1, x right, y down",
+  "tapNote": "Use POST /v1/tap {\"x\":..,\"y\":..,\"jitter\":0} for keyboard keys / candidates (default jitter adds ±17/±22 px in x/y and mis-hits small keys).",
+
+  "wechat": {
+    "inputBarTap": {
+      "x": 0.44,
+      "y": 0.956,
+      "note": "Tap the WeChat chat input field to focus it; soft keyboard (or HID keyboard if not softKeyboard mode) appears."
+    },
+    "chatInputFieldAfterKeyboard": { "y": 0.609, "note": "WeChat's text field sits just above keyboard" }
+  },
+
+  "common": {
+    "candidateRow": {
+      "y": 0.631,
+      "firstCandidateX": 0.088,
+      "note": "Tap a candidate to commit it; after typing pinyin this row shows 你好 👋 不好 👎 ... for nihao"
+    },
+    "toolbar": {
+      "y": 0.881,
+      "keys": {
+        "123": 0.06,
+        "emoji": 0.186,
+        "space": 0.499,
+        "send": 0.874
+      },
+      "note": "发送 turns blue when text present; tap to send message"
+    },
+    "globe": { "x": 0.08, "y": 0.944, "note": "Keyboard switcher (bottom-left, below toolbar)" },
+    "mic": { "x": 0.92, "y": 0.944 }
+  },
+
+  "pinyinFull": {
+    "candidateRowY": 0.631,
+    "rows": [
+      {
+        "y": 0.689,
+        "keys": {
+          "q": 0.049, "w": 0.149, "e": 0.249, "r": 0.349, "t": 0.449,
+          "y": 0.549, "u": 0.649, "i": 0.749, "o": 0.849, "p": 0.949
+        }
+      },
+      {
+        "y": 0.753,
+        "keys": {
+          "a": 0.098, "s": 0.199, "d": 0.298, "f": 0.399, "g": 0.5,
+          "h": 0.599, "j": 0.699, "k": 0.799, "l": 0.899
+        }
+      },
+      {
+        "y": 0.817,
+        "keys": {
+          "shift": 0.063, "z": 0.199, "x": 0.298, "c": 0.399, "v": 0.5,
+          "b": 0.599, "n": 0.699, "m": 0.799, "delete": 0.935
+        }
+      }
+    ],
+    "verified": "n i h a o -> candidates 你好 👋 不好 👎 你号 你 你 -> tap first candidate (0.088, 0.631) -> field 你好 -> send (0.874, 0.881)"
+  },
+
+  "handwriting": {
+    "deleteInCandidateRow": { "x": 0.955, "y": 0.631, "note": "⌫ in candidate bar clears pad/stroke and deletes committed char" },
+    "pad": {
+      "xMin": 0.05, "xMax": 0.95, "yMin": 0.66, "yMax": 0.86,
+      "note": "Blank handwriting area between candidate row and toolbar. Draw strokes with /v1/swipe (curved Bézier randomization is fine)."
+    },
+    "verified": "two quick strokes 横 (0.32,0.74)->(0.62,0.74) then 竖 (0.47,0.695)->(0.47,0.82) back-to-back -> candidates 十 十分 十五 T ナ + 半 -> field 十 -> send",
+    "notes": [
+      "Draw multi-stroke characters back-to-back (< ~0.4s gap). Pausing ~0.8s auto-commits the current recognition (single stroke -> 一/丶 etc) and clears the pad.",
+      "Handwriting keyboard has no visible QWERTY keys — the middle of the keyboard is blank (the pad). If the middle is blank, it is 手写, not 拼音."
+    ]
+  },
+
+  "keyboardSwitcherMenu": {
+    "openedBy": "tap globe (0.08, 0.944)",
+    "tapX": 0.23,
+    "items": [
+      { "label": "键盘设置…", "y": 0.523 },
+      { "label": "简体拼音 (全键盘)", "y": 0.578, "verified": true },
+      { "label": "简体拼音 (九宫格)", "y": 0.628 },
+      { "label": "English (US)", "y": 0.675 },
+      { "label": "表情符号", "y": 0.739 },
+      { "label": "简体手写", "y": 0.811, "verified": true }
+    ]
+  },
+
+  "notes": [
+    "WeChat's keyboard rows sit lower than Notes' (Notes q-row ≈ 0.65; WeChat q-row = 0.689). Always use the WeChat numbers inside WeChat.",
+    "WeChat uses the system's last-used input mode. Same soft keyboard in WeChat as elsewhere (Chinese Pinyin full keyboard / handwriting / English US / emoji).",
+    "Soft keyboard requires MirrorUE softKeyboard=true (engine must not register a HID keyboard)."
+  ]
+}

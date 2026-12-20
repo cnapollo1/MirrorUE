@@ -27,6 +27,8 @@ struct AppArgs {
     var httpPort: Int = 8090
     var web: Bool = false
     var openWeb: Bool = false
+    var source: String = "cmio"
+    var transport: String = "auto"
 
     static func parse(_ argv: [String]) -> AppArgs {
         var a = AppArgs()
@@ -45,6 +47,14 @@ struct AppArgs {
                 if let v, let n = Int(v) { a.httpPort = n }; i += 2
             case "--web":
                 a.web = true; i += 1
+            case "--source":
+                if let v { a.source = v.lowercased() }; i += 2
+            case "--transport":
+                if let v {
+                    let t = v.lowercased()
+                    a.transport = t == "wireless" ? "wifi" : t
+                }
+                i += 2
             case "--open-web":
                 a.web = true; a.openWeb = true; i += 1
             case "-h", "--help":
@@ -58,6 +68,10 @@ struct AppArgs {
                 tunnel — Network when available so USB stays free for capture.
 
                 Web Mirror & Remote Access Parameters:
+                  --source SOURCE  Video source: cmio (default, USB screen capture) or
+                                  airplay (macOS AirPlay receiver window, wireless iPhones)
+                  --transport LINK Phone link: auto (default: USB when plugged), usb (USB CMIO +
+                                  USB HID), or wifi (wireless CoreDevice stream over Wi‑Fi; iOS 27+)
                   --web          Serve Web Mirror Studio at http://127.0.0.1:<port>/web
                   --open-web     Serve Web Mirror and open default web browser
                   --public       Generate a public HTTPS tunnel URL for remote control over the internet
@@ -143,7 +157,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var control = ControlClient()
     private let deviceActionGate = DeviceActionGate()
     var muvsReader: VideoSocketReader?
-    var capture: DeviceScreenCapture?
+    var audioReader: AudioSocketReader?
+    var capture: (any LiveCaptureSource)?
+    private let audioPlayer = AudioPlayback()
+    private var lastSlotPresentedAt: CFTimeInterval = 0
     private let captureClock = NSLock()
     private var lastCaptureNs: UInt64 = 0
     private let agentObservationLock = NSLock()
@@ -153,9 +170,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     )?
     var session: TunnelSession?
     var codecLabel = "muvs3"
+    /// Link actually in use ("usb" or "wifi") — distinct from the physical
+    /// usbmux connection type (a phone can be plugged for charging/pairing
+    /// while the session runs over Wi‑Fi).
+    var activeLinkTransport = "usb"
+    /// Link chosen in the UI picker / menu ("usb" or "wifi"); nil = auto.
+    var uiTransportOverride: String?
+    /// Value the running engine was launched with (soft keyboard flag is read at launch).
+    var softKeyboardApplied = MirrorUESettings.softKeyboard
     var musicSafe = false
     private var lastStatusTick = CACurrentMediaTime()
     private var didRevealMirror = false
+    private var didFinishBoot = false
+    /// True once the CoreDevice tunnel/HID is ready to accept input (the
+    /// screen may already be visible via screen-first CMIO capture).
+    private var controlsReady = false
+    /// Set when CMIO capture was kicked off in init; boot reuses it instead of
+    /// tearing it down before the first frame.
+    private var cmioPrewarmed = false
     /// Top inset above the phone stage (titlebar / traffic lights + header bar).
     private let chromeTop: CGFloat = 46
     /// Gap + dock + bottom margin under the stage.
@@ -191,12 +223,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     init(args: AppArgs) {
         self.args = args
         self.mirrorAspect = args.width / max(args.height, 1)
+        super.init()
+        // Pre-warm the USB screen capture before AppKit finishes launching:
+        // CMIO takes 1.5–3 s to deliver its first frame, and it must be live
+        // before the CoreDevice tunnel opens (starting CMIO tears down an
+        // existing tunnel). Kicking it off in init saves the UI setup time.
+        if let udid = args.udid, args.source != "airplay" {
+            let env = ProcessInfo.processInfo.environment
+            let streamRaw = env["MIRRORUE_DISPLAY_STREAM"]?.lowercased()
+            let streamRequested = streamRaw == "1" || streamRaw == "true" || streamRaw == "yes"
+            let skipCMIO = env["MIRRORUE_SKIP_CMIO"] == "1"
+            let transport = (args.transport == "usb" || args.transport == "wifi")
+                ? args.transport
+                : (env["MIRRORUE_TRANSPORT"]?.lowercased() == "wifi" ? "wifi" : "")
+            let usbAttached = ((try? Usbmux.usbDevices()) ?? []).contains { $0.udid == udid }
+            let isUSB = transport == "usb" || (transport.isEmpty && usbAttached)
+            if isUSB && !skipCMIO && !streamRequested {
+                capture = makeCMIOCapture(udid: udid)
+                cmioPrewarmed = true
+            }
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         MirrorUESettings.applyToEnvironment()
         installMainMenu()
-        _ = DeviceScreenCapture.isAvailable
 
         LocalAPIServer.shared.allowRemote = true
         startLocalAPI()
@@ -249,7 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         root.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         window.contentView = root
 
-        control.baseURL = URL(string: "http://127.0.0.1:\(args.httpPort)")!
+        control.baseURL = URL(string: "http://127.0.0.1:\(args.httpPort + 1)")!
 
         stage = MirrorStageView(frame: .zero)
         stage.translatesAutoresizingMaskIntoConstraints = false
@@ -327,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 latencyMs: latencySnap?.p95Ms ?? 0,
                 width: w > 0 ? w : 390,
                 height: h > 0 ? h : 844,
-                connectionLink: self.session?.device.connectionType ?? "USB usbmux",
+                connectionLink: self.activeLinkTransport == "wifi" ? "Wi‑Fi" : "USB",
                 keyboardLayout: MirrorUESettings.keyboardMode.rawValue,
                 apiPort: Int(LocalAPIServer.shared.port),
                 apiRunning: LocalAPIServer.shared.isRunning,
@@ -809,30 +860,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.deviceActionGate.endWorkflowPlayback()
         }
         api.controlProvider = { [weak self] in
-            guard let self, self.didRevealMirror else { return nil }
+            guard let self, self.didRevealMirror, self.controlsReady else { return nil }
             return self.control
         }
         api.touchModeProvider = { [weak self] in
             self?.metalView.touchMode ?? .portrait
+        }
+        api.onSettingsApplied = { [weak self] restartCapture in
+            guard let self else { return }
+            if restartCapture {
+                if let capture = self.capture, capture.isRunning {
+                    capture.stop()
+                    capture.start()
+                }
+                self.metalView?.preferredFramesPerSecond = DeviceScreenCapture.captureFPS
+            }
+            if !MirrorUESettings.playAudio {
+                self.audioPlayer.stop()
+            }
+            self.status.stringValue = "settings saved · \(MirrorUESettings.captureFPS) fps · \(MirrorUESettings.keyboardMode.rawValue)"
+            self.applySoftKeyboardSettingIfNeeded()
         }
         api.statusProvider = { [weak self] in
             guard let self else { return [:] }
             return [
                 "connected": self.didRevealMirror,
                 "device": self.cachedDeviceName,
+                "udid": self.session?.device.udid ?? "",
                 "codec": self.codecLabel,
                 "state": self.connectionState.title,
                 "engineAlive": self.session?.isAlive ?? false,
                 "displayFps": self.metalView?.fps ?? 0,
                 "captureFps": self.capture?.inboundFps ?? 0,
                 "apiPort": Int(LocalAPIServer.shared.port),
+                "audioBuffers": self.capture?.audioBuffersReceived ?? 0,
+                "audioClients": LocalAPIServer.shared.audioClientCount,
             ]
         }
         api.frameProvider = { [weak self] maxW, format in
             guard let self else { return nil }
             let ext = format.lowercased() == "png" ? "png" : "jpg"
+            // Per-instance filename: several MirrorUE instances share $TMPDIR.
             let url = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("mirrorue-live-frame.\(ext)")
+                .appendingPathComponent("mirrorue-live-frame-\(self.args.httpPort).\(ext)")
             let ok = CaptureStudio.shared.writeFrame(
                 self.metalView?.latestPixelBuffer(),
                 to: url,
@@ -891,7 +961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let snapshot = await service.snapshot() else { return false }
             return !snapshot.status.isTerminal
         }
-        let port = UInt16(ProcessInfo.processInfo.environment["MIRRORUE_API_PORT"].flatMap(Int.init) ?? 8090)
+        let port = UInt16(args.httpPort)
         api.start(port: port)
     }
 
@@ -1163,6 +1233,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Privacy & Security…", action: #selector(showPrivacy), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        let linkMenu = NSMenu(title: "Link")
+        linkMenu.addItem(withTitle: "USB (CoreMediaIO / USB HID)", action: #selector(connectViaUSB), keyEquivalent: "")
+        linkMenu.addItem(withTitle: "Wi‑Fi (CoreDevice stream via Wi‑Fi)", action: #selector(connectViaWiFi), keyEquivalent: "")
+        let linkItem = NSMenuItem(title: "Link", action: nil, keyEquivalent: "")
+        linkItem.submenu = linkMenu
+        appMenu.addItem(linkItem)
         appMenu.addItem(withTitle: "Workflows", action: #selector(showWorkflows), keyEquivalent: "")
         appMenu.addItem(withTitle: "AI Runs", action: #selector(showAgent), keyEquivalent: "")
         appMenu.addItem(withTitle: "AI Provider…", action: #selector(showAIProviderSettings), keyEquivalent: "")
@@ -1229,6 +1305,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         privacyPanel = panel
     }
 
+    /// The soft-keyboard flag is read by the engine at launch: restart the
+    /// engine (re-boot the device) when the setting changed so it takes effect.
+    func applySoftKeyboardSettingIfNeeded() {
+        let wanted = MirrorUESettings.softKeyboard
+        guard wanted != softKeyboardApplied else { return }
+        softKeyboardApplied = wanted
+        guard let device = lastBootDevice else { return }
+        fputs("MirrorUE: soft-keyboard setting changed — restarting engine\n", stderr)
+        Task { await boot(device: device) }
+    }
+
     @objc func showSettings() {
         guard settingsPanel == nil, let root = window.contentView else { return }
         let panel = SettingsPanel(frame: root.bounds)
@@ -1244,6 +1331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 capture.stop()
                 capture.start()
             }
+            self?.applySoftKeyboardSettingIfNeeded()
         }
         root.addSubview(panel)
         settingsPanel = panel
@@ -1627,7 +1715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             connecting?.showFailed(title: message, detail: detail, steps: state.steps)
         }
         let isConnected = state.isConnected
-        let linkName = session?.device.connectionType ?? "USB"
+        let linkName = activeLinkTransport == "wifi" ? "Wi‑Fi" : "USB"
         let latencySnap = metalView?.presentLatency.snapshot()
         headerBar?.updateDeviceStatus(
             name: cachedDeviceName,
@@ -1651,6 +1739,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         applyConnectionState(.pickingDevice)
     }
 
+    @objc private func connectViaUSB() { reconnectTransport("usb") }
+    @objc private func connectViaWiFi() { reconnectTransport("wifi") }
+
+    private func reconnectTransport(_ transport: String) {
+        uiTransportOverride = transport
+        if let device = lastBootDevice {
+            Task { await boot(device: device) }
+        } else {
+            showDevicePicker()
+        }
+    }
+
     private func showDevicePicker() {
         // Hard gate: never show the picker until permissions onboarding finished.
         guard !MirrorUEPermissions.needsPermissionGate else {
@@ -1660,10 +1760,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         picker?.removeFromSuperview()
         let view = DevicePickerView(frame: window.contentView!.bounds)
         view.autoresizingMask = [.width, .height]
-        view.onSelect = { [weak self] device in
+        view.onSelect = { [weak self] device, transport in
             guard let self else { return }
             self.picker?.removeFromSuperview()
             self.picker = nil
+            self.uiTransportOverride = transport
             self.window.makeFirstResponder(self.metalView)
             Task { await self.boot(device: device) }
         }
@@ -1673,12 +1774,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         deviceBadge.set(symbol: "iphone", text: "MirrorUE")
     }
 
-    private func showConnecting(device: DeviceInfo) {
+    private func showConnecting(
+        device: DeviceInfo,
+        initialState: ConnectionState = .openingTunnel(link: "linking…")
+    ) {
         connecting?.removeFromSuperview()
         let overlay = ConnectingOverlay(frame: window.contentView!.bounds)
         overlay.autoresizingMask = [.width, .height]
-        overlay.show(device: device, step: ConnectionState.openingTunnel(link: "linking…").title)
-        overlay.setSteps(ConnectionState.openingTunnel(link: "linking…").steps)
+        overlay.show(device: device, step: initialState.title)
+        overlay.setSteps(initialState.steps)
         overlay.onRetry = { [weak self] in
             guard let self, let device = self.lastBootDevice else { return }
             self.recoveryAttempt = 0
@@ -1695,7 +1799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         connecting = overlay
         deviceBadge.set(symbol: "iphone", text: device.name ?? "iPhone", tip: "Connexion en cours…")
         cachedDeviceName = device.name ?? "iPhone"
-        applyConnectionState(.openingTunnel(link: "linking…"))
+        applyConnectionState(initialState)
     }
 
     private func updateConnecting(step: String, steps: [String], link: String, symbol: String = "cable.connector") {
@@ -1710,7 +1814,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         connecting?.hideAnimated()
         connecting = nil
         didRevealMirror = true
-        applyConnectionState(.connected(codec: codecLabel))
+        if controlsReady {
+            applyConnectionState(.connected(codec: codecLabel))
+        } else {
+            // Screen-first USB: the picture is live; tunnel/HID are still coming up.
+            let link = activeLinkTransport == "wifi" ? "Wi‑Fi · HID" : "USB · HID"
+            applyConnectionState(.connectingControls(link: link))
+        }
         maybeShowFirstHints()
     }
 
@@ -1721,7 +1831,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hints.present(in: root)
     }
 
+    /// Link forced by the UI picker / --transport / MIRRORUE_TRANSPORT ("usb" or "wifi").
+    private var explicitTransportChoice: String? {
+        if let t = uiTransportOverride, t == "usb" || t == "wifi" { return t }
+        if args.transport == "usb" || args.transport == "wifi" { return args.transport }
+        let env = ProcessInfo.processInfo.environment["MIRRORUE_TRANSPORT"]?.lowercased()
+        if env == "usb" || env == "wifi" { return env }
+        return nil
+    }
+
     private func boot(udid: String) async {
+        let forcedWifi = explicitTransportChoice == "wifi"
+        if args.source == "airplay" || forcedWifi {
+            // Wireless: the phone may not be in usbmux at all.
+            let info = (try? Usbmux.pick(udid: udid))
+                ?? DeviceInfo(udid: udid, connectionType: "Wi-Fi")
+            await boot(device: info)
+            return
+        }
         do {
             let info = try Usbmux.pick(udid: udid)
             await boot(device: info)
@@ -1763,45 +1890,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func boot(device info: DeviceInfo) async {
         didRevealMirror = false
+        didFinishBoot = false
+        controlsReady = false
         lastBootDevice = info
         session?.stop()
         session = nil
+        let peer = (try? Usbmux.controlPeer(for: info.udid)) ?? info
+        let explicitTransport = explicitTransportChoice
+        let linkTransport = explicitTransport ?? (peer.connectionType == "USB" ? "usb" : "wifi")
+        let link = linkTransport == "usb" ? "USB tunnel" : "Wi‑Fi tunnel"
+        let hidLink = linkTransport == "usb" ? "USB · HID" : "Wi‑Fi · HID"
+        let env = ProcessInfo.processInfo.environment
+        let streamRaw = env["MIRRORUE_DISPLAY_STREAM"]?.lowercased()
+        let engineStreamRequested = streamRaw == "1" || streamRaw == "true" || streamRaw == "yes"
+        let skipCMIO = env["MIRRORUE_SKIP_CMIO"] == "1"
+        // USB (HID-only engine): start CMIO capture BEFORE the tunnel. Starting
+        // CMIO tears down an existing CoreDevice tunnel, so capture must be live
+        // first; the first frame is revealed immediately and controls follow.
+        let screenFirst = linkTransport == "usb" && args.source != "airplay"
+            && !skipCMIO && !engineStreamRequested
         DispatchQueue.main.async {
-            self.showConnecting(device: info)
+            self.activeLinkTransport = linkTransport
+            self.showConnecting(
+                device: info,
+                initialState: screenFirst ? .startingScreen : .openingTunnel(link: link)
+            )
             self.window.title = info.name ?? "MirrorUE"
         }
         do {
-            let peer = (try? Usbmux.controlPeer(for: info.udid)) ?? info
-            let link = peer.connectionType == "USB" ? "USB tunnel" : "Wi‑Fi tunnel"
-            DispatchQueue.main.async {
-                self.applyConnectionState(.openingTunnel(link: link))
+            if screenFirst {
+                await startCMIOCaptureFirst()
+                DispatchQueue.main.async {
+                    if self.connecting != nil {
+                        self.applyConnectionState(.connectingControls(link: hidLink))
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.applyConnectionState(.openingTunnel(link: link))
+                }
             }
             let session = TunnelSession(device: peer, httpPort: args.httpPort)
+            session.transportOverride = explicitTransport
             try session.start()
             session.onProcessExit = { [weak self] code in
-                guard let self, self.didRevealMirror else { return }
+                guard let self, self.didFinishBoot else { return }
                 fputs("MirrorUE: engine exited (\(code)) — recovering\n", stderr)
                 self.handleEngineDeath(code: code)
             }
             self.session = session
             self.control.baseURL = session.controlBaseURL
             try await session.waitUntilReady()
-            let hidLink = peer.connectionType == "USB" ? "USB · HID" : "Wi‑Fi · HID"
+            let rsd = session.rsdSession
             DispatchQueue.main.async {
-                self.applyConnectionState(.attachingHID(link: hidLink))
-            }
-            if let rsd = session.rsdSession {
-                control.hidSocketPath = rsd.hidSocketPath
-                startVideo(rsd)
-            } else {
-                startVideo(nil)
-            }
-            DispatchQueue.main.async {
-                self.applyConnectionState(.startingCapture)
+                if !screenFirst || !self.didRevealMirror {
+                    self.applyConnectionState(.attachingHID(link: hidLink))
+                }
+                if let rsd {
+                    self.control.hidSocketPath = rsd.hidSocketPath
+                    self.startVideo(rsd)
+                } else {
+                    self.startVideo(nil)
+                }
+                self.controlsReady = true
+                if self.didRevealMirror {
+                    self.applyConnectionState(.connected(codec: self.codecLabel))
+                } else if !screenFirst {
+                    self.applyConnectionState(.startingCapture)
+                }
                 self.window.makeFirstResponder(self.metalView)
             }
             recoveryAttempt = 0
             engineRecoveryAttempt = 0
+            didFinishBoot = true
         } catch {
             // One automatic retry for flaky tunnel bring-up.
             if recoveryAttempt < 2 {
@@ -1809,7 +1970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 DispatchQueue.main.async {
                     self.applyConnectionState(.recovering(message: "Reopening connection…", attempt: self.recoveryAttempt))
                 }
-                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 await boot(device: info)
                 return
             }
@@ -1818,21 +1979,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func startVideo(_ rsd: RsdSession?) {
-        muvsReader?.stop()
-        muvsReader = nil
-        capture?.stop()
-        capture = nil
-
-        // Primary picture: system screen capture (QuickTime / AirPlay-style DAL).
-        let source = DeviceScreenCapture()
+    /// Create and start the CoreMediaIO screen capture source. Kept separate so
+    /// the USB path can start the screen before the CoreDevice tunnel.
+    private func makeCMIOCapture(udid explicitUDID: String? = nil) -> DeviceScreenCapture {
+        let target = explicitUDID ?? session?.device.udid ?? lastBootDevice?.udid
+        let source = DeviceScreenCapture(deviceUDID: target)
         source.onFrame = { [weak self] pixels in self?.handleCapturedFrame(pixels) }
+        source.onAudio = { [weak self] pcm in self?.handleCapturedAudio(pcm) }
         source.onActive = { [weak self] name in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.codecLabel = "coremediaio"
-                self.applyConnectionState(.connected(codec: "screen · \(name)"))
                 fputs("MediaKit: presenting via \(name)\n", stderr)
+                if self.controlsReady, self.didRevealMirror {
+                    self.applyConnectionState(.connected(codec: "screen · \(name)"))
+                }
             }
         }
         source.onStalled = { [weak self] in
@@ -1849,10 +2010,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         source.start()
-        capture = source
+        return source
+    }
+
+    /// USB screen-first: start CMIO capture (if not pre-warmed in init) and wait
+    /// until the first frame is revealed before opening the CoreDevice tunnel —
+    /// starting CMIO tears down an existing tunnel, so the capture must be live
+    /// first. Wait is bounded so HID can still come up when capture is unavailable.
+    private func startCMIOCaptureFirst() async {
+        let usable = capture != nil && (capture?.isRunning == true || cmioPrewarmed)
+        cmioPrewarmed = false
+        if !usable {
+            capture?.stop()
+            capture = nil
+            capture = makeCMIOCapture()
+        }
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if didRevealMirror { return }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+    }
+
+    private func startVideo(_ rsd: RsdSession?) {
+        muvsReader?.stop()
+        muvsReader = nil
+        audioReader?.stop()
+        audioReader = nil
+        if args.source == "airplay" {
+            if capture == nil {
+                let source = AirPlayWindowCapture()
+                source.onFrame = { [weak self] pixels in self?.handleCapturedFrame(pixels) }
+                source.onAudio = { [weak self] pcm in self?.handleCapturedAudio(pcm) }
+                source.onActive = { [weak self] name in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.codecLabel = "airplay"
+                        self.applyConnectionState(.connected(codec: "airplay · \(name)"))
+                        fputs("MediaKit: presenting via AirPlay window \(name)\n", stderr)
+                    }
+                }
+                source.onStalled = { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.didRevealMirror = false
+                        self.metalView?.markSourceStalled()
+                        self.applyConnectionState(.startingCapture)
+                        fputs("MediaKit: AirPlay stream ended — waiting for screen…\n", stderr)
+                    }
+                }
+                source.onRecovered = { [weak self] name in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.codecLabel = "airplay"
+                        self.applyConnectionState(.connected(codec: "airplay · \(name)"))
+                    }
+                }
+                source.start()
+                capture = source
+                codecLabel = "airplay"
+            }
+            return
+        }
+        // CoreMediaIO capture and the CoreDevice tunnel fight on the phone:
+        // starting CMIO tears the tunnel down (HID dies). The engine is
+        // HID-only by default (MIRRORUE_DISPLAY_STREAM=0) so CMIO always
+        // provides the picture; if the engine itself streams video
+        // (MIRRORUE_DISPLAY_STREAM=1), use only that path.
+        let skipCMIO = ProcessInfo.processInfo.environment["MIRRORUE_SKIP_CMIO"] == "1"
+        let engineStreamsVideo = rsd?.displayStreamAvailable ?? false
+        let wantCMIO = !skipCMIO && !engineStreamsVideo
+        // Keep a live CoreMediaIO session across engine restarts: stopping and
+        // restarting capture makes the device drop the fresh tunnel again.
+        let keepExistingCMIO = wantCMIO && capture?.isRunning == true
+        if !keepExistingCMIO {
+            capture?.stop()
+            capture = nil
+            if wantCMIO {
+                // Primary picture: system screen capture (QuickTime / AirPlay-style DAL).
+                capture = makeCMIOCapture()
+            }
+        }
 
         // Engine stream as fallback until the screen device appears (locked phone).
-        let path = rsd?.videoSocketPath ?? "/tmp/mirrorue_video.sock"
+        let path = rsd?.videoSocketPath ?? InstancePaths.videoSocket(for: args.httpPort)
         let reader = VideoSocketReader(path: path)
         reader.onBind = { [weak self] ring in
             self?.noteVideoSize(width: ring.width, height: ring.height)
@@ -1865,6 +2106,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         reader.start()
         muvsReader = reader
         if codecLabel == "muvs3" { codecLabel = reader.codecName }
+        // Engine-source audio (CoreDevice display stream, iOS 27+): PCM over
+        // the audio socket — feeds the web `/v1/audio` WS and local playback.
+        if engineStreamsVideo {
+            let audioPath = rsd?.audioSocketPath ?? InstancePaths.audioSocket(for: args.httpPort)
+            let audio = AudioSocketReader(path: audioPath)
+            audio.onChunk = { [weak self] pcm in self?.handleCapturedAudio(pcm) }
+            audio.start()
+            audioReader = audio
+        }
     }
 
     private func handleSlotFrame(_ frame: SlotFrame) {
@@ -1872,6 +2122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if captureIsFresh {
             muvsReader?.acknowledge(seq: frame.seq, displayedNs: frame.producedNs)
             return
+        }
+        // Honour the Frame rate setting for engine-stream frames too (e.g. 30 fps).
+        let targetFPS = DeviceScreenCapture.captureFPS
+        if targetFPS < 120 {
+            let now = CACurrentMediaTime()
+            if now - lastSlotPresentedAt < 1.0 / Double(targetFPS) * 0.85 {
+                muvsReader?.acknowledge(seq: frame.seq, displayedNs: frame.producedNs)
+                return
+            }
+            lastSlotPresentedAt = now
         }
         metalView.present(slot: frame.slot, seq: frame.seq, producedNs: frame.producedNs)
         revealMirrorIfNeeded()
@@ -1882,6 +2142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handleCapturedFrame(_ pixels: CVPixelBuffer) {
+        guard metalView != nil else { return }
         let w = CVPixelBufferGetWidth(pixels)
         let h = CVPixelBufferGetHeight(pixels)
         noteVideoSize(width: w, height: h)
@@ -1895,6 +2156,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             latency: capture?.deliveryLag,
             detail: String(format: "in %.0f", inbound)
         )
+    }
+
+    /// Phone system audio (s16le 48 kHz stereo) captured from the CMIO device:
+    /// play locally on this Mac (unless muted) and forward to web clients.
+    private func handleCapturedAudio(_ pcm: Data) {
+        LocalAPIServer.shared.pushAudio(pcm)
+        if MirrorUESettings.playAudio {
+            audioPlayer.enqueue(pcm)
+        }
     }
 
     private func revealMirrorIfNeeded() {
@@ -1941,7 +2211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.linkBadge.isHidden = true
             }
             let isConnected = self.connectionState.isConnected || self.didRevealMirror
-            let linkName = self.session?.device.connectionType ?? "USB"
+            let linkName = self.activeLinkTransport == "wifi" ? "Wi‑Fi" : "USB"
             self.headerBar?.updateDeviceStatus(
                 name: self.cachedDeviceName,
                 link: linkName,
@@ -2294,14 +2564,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             status.stringValue = "clipboard empty"
             return
         }
-        // Put text on pasteboard (already there) and send Cmd+V to the phone.
-        for chord in KeyboardTranslator.pasteChords(text) {
-            control.key(down: true, usage: chord.usage, character: "", mods: chord.mods)
-            control.key(down: false, usage: chord.usage, character: "", mods: chord.mods)
-        }
-        control.keyboardReset()
+        // Put the Mac clipboard on the phone pasteboard (CoreDevice service)
+        // and press Cmd+V on the phone.
         WorkflowRecorder.shared.typed(text)
         status.stringValue = "pasted \(min(text.count, 40)) chars"
+        Task { await self.control.pasteText(text) }
     }
 
     @objc func toggleShowTouches() {
@@ -2358,7 +2625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ?? LatencyWindow.Snapshot(p50Ms: 0, p95Ms: 0, count: 0)
         let peer = lastBootDevice
         let input: String = {
-            if control.hidSocketPath != nil { return "CoreDevice Network/USB HID" }
+            if control.hidSocketPath != nil { return activeLinkTransport == "wifi" ? "CoreDevice Wi‑Fi HID" : "CoreDevice USB HID" }
             return "HTTP fallback"
         }()
         return DiagnosticsReport(
@@ -2391,6 +2658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         picker?.stopPolling()
         session?.stop()
         muvsReader?.stop()
+        audioReader?.stop()
         capture?.stop()
     }
 }
@@ -2616,6 +2884,9 @@ final class FrameView: MTKView, MTKViewDelegate {
     var onDisplayed: ((UInt32, UInt64) -> Void)?
     private var slotTextures: [MTLTexture] = []
     private var slotBuffers: [MTLBuffer] = []
+    private var ringWidth = 0
+    private var ringHeight = 0
+    private var ringStride = 0
     private(set) var zeroCopySlots = false
     private var pending: (slot: Int, seq: UInt32, producedNs: UInt64)?
     private var liveCapture: CaptureFrameRing.Slot?
@@ -2785,6 +3056,9 @@ final class FrameView: MTKView, MTKViewDelegate {
         slotBuffers.removeAll()
         pending = nil
         zeroCopySlots = false
+        ringWidth = ring.width
+        ringHeight = ring.height
+        ringStride = ring.bytesPerRow
 
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: ring.width, height: ring.height, mipmapped: false
@@ -2839,8 +3113,36 @@ final class FrameView: MTKView, MTKViewDelegate {
             return
         }
         pending = (slot, seq, producedNs)
+        let buffer = slot < slotBuffers.count ? slotBuffers[slot] : nil
+        let w = ringWidth, h = ringHeight, stride = ringStride
         uploadLock.unlock()
         tickFrame()
+
+        // H.264 / JPEG streaming for engine-stream frames (CMIO is skipped on iOS 27+).
+        let api = LocalAPIServer.shared
+        guard let buffer, w > 0, h > 0, stride > 0,
+              api.hasH264StreamingClients || api.hasJPEGStreamingClients else { return }
+        var pb: CVPixelBuffer?
+        let status = CVPixelBufferCreateWithBytes(
+            kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+            buffer.contents(), stride, nil, nil, nil, &pb
+        )
+        guard status == kCVReturnSuccess, let pb else { return }
+        if api.hasH264StreamingClients {
+            H264StreamEncoder.shared.encode(pb)
+        }
+        if api.hasJPEGStreamingClients {
+            if OSAtomicAdd32(1, &streamEncodingCount) <= 2 {
+                Self.streamEncodeQueue.async { [weak self] in
+                    if let jpeg = CaptureStudio.shared.encodeJPEG(pb, maxWidth: 900, quality: 0.88, forStreaming: true) {
+                        api.pushFrame(jpeg)
+                    }
+                    _ = self.map { OSAtomicAdd32(-1, &$0.streamEncodingCount) }
+                }
+            } else {
+                OSAtomicAdd32(-1, &streamEncodingCount)
+            }
+        }
     }
 
     /// Zero-copy CoreMediaIO path: GPU samples the IOSurface macOS filled.
@@ -2904,6 +3206,23 @@ final class FrameView: MTKView, MTKViewDelegate {
         return lastPixelBuffer
     }
 
+    /// Stop redrawing the last frame after the video source disappears, so the
+    /// display fps counters drop to 0 until frames resume (AirPlay mirror ended).
+    func markSourceStalled() {
+        uploadLock.lock()
+        continuousCapture = false
+        frames = 0
+        t0 = CACurrentMediaTime()
+        fps = 0
+        uploadLock.unlock()
+        let pause = { [weak self] in
+            guard let self else { return }
+            self.isPaused = true
+            self.enableSetNeedsDisplay = true
+        }
+        if Thread.isMainThread { pause() } else { DispatchQueue.main.async(execute: pause) }
+    }
+
     private func tickFrame() {
         frames += 1
         let now = CACurrentMediaTime()
@@ -2924,7 +3243,11 @@ final class FrameView: MTKView, MTKViewDelegate {
             self.uploadLock.lock()
             self.drawScheduled = false
             self.uploadLock.unlock()
-            self.draw(in: self)
+            // Call MTKView's own draw entry point so it manages the drawable
+            // pool (currentDrawable/currentRenderPassDescriptor) per frame.
+            // Calling the delegate method directly re-presented stale drawables
+            // and left trails during motion.
+            self.draw()
         }
     }
 
