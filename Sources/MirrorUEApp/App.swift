@@ -11,11 +11,18 @@ import ControlKit
 enum MirrorUEMain {
     static func main() {
         let args = AppArgs.parse(CommandLine.arguments)
+        if args.headless && args.udid == nil {
+            fputs("MirrorUE: --headless/--web-only requires --udid <UDID> (the device picker needs a window)\n", stderr)
+            exit(2)
+        }
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        // Headless web service: no Dock icon, no menu bar, no visible window.
+        app.setActivationPolicy(args.headless ? .accessory : .regular)
         let delegate = AppDelegate(args: args)
         app.delegate = delegate
-        app.activate(ignoringOtherApps: true)
+        if !args.headless {
+            app.activate(ignoringOtherApps: true)
+        }
         app.run()
     }
 }
@@ -27,6 +34,7 @@ struct AppArgs {
     var httpPort: Int = 8090
     var web: Bool = false
     var openWeb: Bool = false
+    var headless: Bool = false
     var source: String = "cmio"
     var transport: String = "auto"
 
@@ -47,6 +55,10 @@ struct AppArgs {
                 if let v, let n = Int(v) { a.httpPort = n }; i += 2
             case "--web":
                 a.web = true; i += 1
+            case "--headless", "--web-only", "--no-window":
+                a.web = true
+                a.headless = true
+                i += 1
             case "--source":
                 if let v { a.source = v.lowercased() }; i += 2
             case "--transport":
@@ -61,7 +73,7 @@ struct AppArgs {
                 fputs("""
                 MirrorUE — Swift/Metal iPhone mirror
 
-                  MirrorUE [--udid UDID] [--width 340] [--height 720] [--web] [--open-web] [--web-port 8090]
+                  MirrorUE [--udid UDID] [--width 340] [--height 720] [--web] [--headless] [--open-web] [--web-port 8090]
 
                 Video uses the system CoreMediaIO screen device (same source as
                 QuickTime / iPhone presentation). Control uses a CoreDevice
@@ -73,6 +85,8 @@ struct AppArgs {
                   --transport LINK Phone link: auto (default: USB when plugged), usb (USB CMIO +
                                   USB HID), or wifi (wireless CoreDevice stream over Wi‑Fi; iOS 27+)
                   --web          Serve Web Mirror Studio at http://127.0.0.1:<port>/web
+                  --headless     Run the Web/HTTP service without a desktop window or Dock icon
+                                  (alias: --web-only, --no-window). Requires --udid.
                   --open-web     Serve Web Mirror and open default web browser
                   --public       Generate a public HTTPS tunnel URL for remote control over the internet
                   --web-port N   Specify custom port for HTTP API and Web Mirror (default: 8090)
@@ -211,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var fullScreenSession = false
     private var sidebarWidthConstraint: NSLayoutConstraint?
     private var workflowPlaybackHoldsLease = false
+    private var headlessActivity: NSObjectProtocol?
 
     private var inFullScreen: Bool {
         fullScreenSession || window?.styleMask.contains(.fullScreen) == true
@@ -252,7 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         LocalAPIServer.shared.allowRemote = true
         startLocalAPI()
 
-        if args.web || args.openWeb {
+        if args.web || args.openWeb || args.headless {
             print("==> Web Mirror Studio active at http://127.0.0.1:\(args.httpPort)/web")
             if args.openWeb {
                 if let url = URL(string: "http://127.0.0.1:\(args.httpPort)/web") {
@@ -335,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bezel.addSubview(rim)
 
         metalView = FrameView(frame: .zero, device: device, control: control)
+        metalView.headless = args.headless
         metalView.manualControlAllowed = { [weak self] in
             self?.deviceActionGate.allowsManualActions ?? false
         }
@@ -486,8 +502,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             linkBadge.heightAnchor.constraint(equalToConstant: 24),
         ])
 
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if args.headless {
+            // Keep the window object (view hierarchy + frame pipeline stay
+            // wired) but never show it, and keep App Nap / idle sleep away so
+            // the web stream keeps its frame rate while running unattended.
+            window.orderOut(nil)
+            headlessActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .idleSystemSleepDisabled],
+                reason: "MirrorUE headless Web Mirror Studio"
+            )
+            fputs("MirrorUE: headless mode — no desktop window (quit with Ctrl+C)\n", stderr)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         resizeWindowToVideo(animated: false)
         installSessionHealthObservers()
         configurePhoneAgent()
@@ -1752,6 +1780,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func showDevicePicker() {
+        if args.headless {
+            fputs("MirrorUE: device picker unavailable in headless mode; pass --udid <UDID>\n", stderr)
+            return
+        }
         // Hard gate: never show the picker until permissions onboarding finished.
         guard !MirrorUEPermissions.needsPermissionGate else {
             showPermissionsGate()
@@ -1825,6 +1857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func maybeShowFirstHints() {
+        guard !args.headless else { return }
         guard !MirrorUESettings.didShowFirstHints, let root = window.contentView else { return }
         MirrorUESettings.didShowFirstHints = true
         let hints = FirstUseHintsOverlay(frame: root.bounds)
@@ -1861,6 +1894,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func presentBootFailure(_ error: Error) {
         let message = "Couldn’t connect"
         let detail = friendlyError(error)
+        if args.headless {
+            fputs("MirrorUE: boot failed: \(detail)\n", stderr)
+            DispatchQueue.main.async {
+                self.applyConnectionState(.failed(message: message, detail: detail))
+            }
+            return
+        }
         DispatchQueue.main.async {
             if self.connecting == nil, let device = self.lastBootDevice {
                 self.showConnecting(device: device)
@@ -2852,6 +2892,9 @@ enum TouchMap {
 final class FrameView: MTKView, MTKViewDelegate {
     private let control: ControlClient
     var manualControlAllowed: (() -> Bool)?
+    /// Headless web-only mode: no window/MTKView draw. Frames are counted and
+    /// pushed to Web encoders directly, and MUVS engine slots are ACKed here.
+    var headless: Bool = false
     private var texture: MTLTexture?
     private var pipeline: MTLRenderPipelineState!
     private var commandQueue: MTLCommandQueue!
@@ -3112,29 +3155,64 @@ final class FrameView: MTKView, MTKViewDelegate {
             uploadLock.unlock()
             return
         }
-        pending = (slot, seq, producedNs)
+        let isHeadless = headless
+        if !isHeadless { pending = (slot, seq, producedNs) }
         let buffer = slot < slotBuffers.count ? slotBuffers[slot] : nil
         let w = ringWidth, h = ringHeight, stride = ringStride
         uploadLock.unlock()
+        if isHeadless {
+            // No visible MTKView to draw into: count the frame, push it to Web
+            // clients, and ACK the engine slot once the encoder/JPEG consumed it.
+            bumpFPS()
+            if producedNs > 0 {
+                let now = monotonicNow()
+                if now > producedNs { presentLatency.add(Double(now - producedNs) / 1_000_000.0) }
+            }
+            let asyncConsumer = encodeSlotFrameForWeb(buffer: buffer, w: w, h: h, stride: stride)
+            if let onDisplayed {
+                if asyncConsumer {
+                    // VT/JPEG read the slot asynchronously; hold the ACK briefly.
+                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(12)) {
+                        onDisplayed(seq, producedNs)
+                    }
+                } else {
+                    onDisplayed(seq, producedNs)
+                }
+            }
+            return
+        }
         tickFrame()
 
         // H.264 / JPEG streaming for engine-stream frames (CMIO is skipped on iOS 27+).
+        _ = encodeSlotFrameForWeb(buffer: buffer, w: w, h: h, stride: stride)
+    }
+
+    /// Encode a slot-memory frame for Web H.264/JPEG streaming. Returns true if
+    /// an asynchronous consumer (H.264 encoder / JPEG queue) may still read it.
+    @discardableResult
+    private func encodeSlotFrameForWeb(buffer: MTLBuffer?, w: Int, h: Int, stride: Int) -> Bool {
         let api = LocalAPIServer.shared
         guard let buffer, w > 0, h > 0, stride > 0,
-              api.hasH264StreamingClients || api.hasJPEGStreamingClients else { return }
+              api.hasH264StreamingClients || api.hasJPEGStreamingClients else { return false }
         var pb: CVPixelBuffer?
         let status = CVPixelBufferCreateWithBytes(
             kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
             buffer.contents(), stride, nil, nil, nil, &pb
         )
-        guard status == kCVReturnSuccess, let pb else { return }
+        guard status == kCVReturnSuccess, let pb else { return false }
+        pushWebStream(pixelBuffer: pb)
+        return true
+    }
+
+    private func pushWebStream(pixelBuffer: CVPixelBuffer) {
+        let api = LocalAPIServer.shared
         if api.hasH264StreamingClients {
-            H264StreamEncoder.shared.encode(pb)
+            H264StreamEncoder.shared.encode(pixelBuffer)
         }
         if api.hasJPEGStreamingClients {
             if OSAtomicAdd32(1, &streamEncodingCount) <= 2 {
                 Self.streamEncodeQueue.async { [weak self] in
-                    if let jpeg = CaptureStudio.shared.encodeJPEG(pb, maxWidth: 900, quality: 0.88, forStreaming: true) {
+                    if let jpeg = CaptureStudio.shared.encodeJPEG(pixelBuffer, maxWidth: 900, quality: 0.88, forStreaming: true) {
                         api.pushFrame(jpeg)
                     }
                     _ = self.map { OSAtomicAdd32(-1, &$0.streamEncodingCount) }
@@ -3145,9 +3223,32 @@ final class FrameView: MTKView, MTKViewDelegate {
         }
     }
 
+    private func bumpFPS() {
+        frames += 1
+        let now = CACurrentMediaTime()
+        if now - t0 >= 1 {
+            fps = Double(frames) / (now - t0)
+            frames = 0
+            t0 = now
+        }
+    }
+
     /// Zero-copy CoreMediaIO path: GPU samples the IOSurface macOS filled.
     func present(_ pixelBuffer: CVPixelBuffer) {
         guard let device = device else { return }
+        if headless {
+            // No window/Metal draw: keep the frame for screenshots, count it
+            // for /status displayFps, and serve Web encoders directly.
+            if CaptureStudio.shared.isRecording {
+                CaptureStudio.shared.appendFrame(pixelBuffer)
+            }
+            uploadLock.lock()
+            lastPixelBuffer = pixelBuffer
+            uploadLock.unlock()
+            bumpFPS()
+            pushWebStream(pixelBuffer: pixelBuffer)
+            return
+        }
         if captureRing == nil {
             captureRing = CaptureFrameRing(device: device, slots: Self.captureSlotCount)
         }
@@ -3176,25 +3277,7 @@ final class FrameView: MTKView, MTKViewDelegate {
         }
 
         // Push encoded frames to all streaming clients immediately.
-        let api = LocalAPIServer.shared
-        if api.hasH264StreamingClients {
-            // Hardware H.264 encoding via M1 Pro Media Engine (<0.5ms)
-            H264StreamEncoder.shared.encode(pixelBuffer)
-        }
-
-        if api.hasJPEGStreamingClients {
-            if OSAtomicAdd32(1, &streamEncodingCount) <= 2 {
-                let capturedBuffer = pixelBuffer
-                Self.streamEncodeQueue.async { [weak self] in
-                    if let jpeg = CaptureStudio.shared.encodeJPEG(capturedBuffer, maxWidth: 900, quality: 0.88, forStreaming: true) {
-                        api.pushFrame(jpeg)
-                    }
-                    _ = self.map { OSAtomicAdd32(-1, &$0.streamEncodingCount) }
-                }
-            } else {
-                OSAtomicAdd32(-1, &streamEncodingCount)
-            }
-        }
+        pushWebStream(pixelBuffer: pixelBuffer)
     }
 
     /// Returns a strong, immutable snapshot of the latest capture frame.
@@ -3224,13 +3307,7 @@ final class FrameView: MTKView, MTKViewDelegate {
     }
 
     private func tickFrame() {
-        frames += 1
-        let now = CACurrentMediaTime()
-        if now - t0 >= 1 {
-            fps = Double(frames) / (now - t0)
-            frames = 0
-            t0 = now
-        }
+        bumpFPS()
 
         uploadLock.lock()
         let schedule = !drawScheduled

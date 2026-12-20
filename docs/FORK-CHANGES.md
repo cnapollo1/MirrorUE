@@ -198,6 +198,14 @@ python3 -m PyInstaller --noconfirm --clean --onedir --name MirrorUEEngine \
 ./bin/MirrorUE --udid 00008110-00094D9836E8401E --web --web-port 8092   # 13 Pro → http://127.0.0.1:8092/web
 ```
 
+无桌面窗口（仅 HTTP/Web 服务；不显示 Dock 图标与菜单栏，需显式指定 `--udid`，按 Ctrl+C 退出）：
+
+```bash
+./bin/MirrorUE --headless --udid 00008110-00094D9836E8401E --transport usb --web --web-port 8092
+```
+
+别名 `--web-only` / `--no-window`。无窗口模式下网页与 HTTP API 功能与桌面端一致；帧计数、H.264/JPEG 推流与引擎 MUVS slot 回收在 `FrameView` 内走无窗口路径（编码/回收不依赖窗口显示）。
+
 ---
 
 ## 四、环境变量
