@@ -11,6 +11,10 @@ import ControlKit
 enum MirrorUEMain {
     static func main() {
         let args = AppArgs.parse(CommandLine.arguments)
+        // A USB unplug tears down CoreMediaIO/engine pipes mid-write; ignore
+        // SIGPIPE so that surfaces as a connection error instead of killing
+        // the app process (exit 141).
+        signal(SIGPIPE, SIG_IGN)
         if args.headless && args.udid == nil {
             fputs("MirrorUE: --headless/--web-only requires --udid <UDID> (the device picker needs a window)\n", stderr)
             exit(2)
