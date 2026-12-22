@@ -32,7 +32,7 @@ struct PointerFrame: @unchecked Sendable {
         guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else {
             return nil
         }
-        let scale = max(1, requestedScale ?? (sw > 720 ? 2 : 1))
+        let scale = max(1, requestedScale ?? (sw > 720 ? 3 : 1))
         let w = (sw + scale - 1) / scale
         let h = (sh + scale - 1) / scale
         guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }

@@ -28,6 +28,7 @@ public enum PointerOrientation: Sendable {
 public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
     public let peripheral: BLEHIDPeripheral
     private let frameProvider: () -> CVPixelBuffer?
+    private let frameGenerationProvider: (() -> UInt64)?
     private let modeProvider: () -> PointerOrientation
     private let controlQueue = DispatchQueue(label: "mirrorue.ble-hid.control", qos: .userInteractive)
     private let dragLock = NSLock()
@@ -51,8 +52,12 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
     private var referenceFrame: PointerFrame?
     private var referenceCorner: CGPoint?
     private var pointerCenter: CGPoint?
+    private var pointerCenterFresh = false
     private var pointerNeedsSeed = false
     private var pxPerCount: Double = 2.8
+    private var fastPxPerCount: Double = 4.6
+    private let maximumMoveCounts = 96
+    private var cachedSnapshot: (generation: UInt64, frame: PointerFrame)?
 
     private let pointerTolerance: CGFloat = 16
     private let referenceInvalidThreshold = 30_000
@@ -64,10 +69,12 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
 
     public init(
         frameProvider: @escaping () -> CVPixelBuffer?,
+        frameGenerationProvider: (() -> UInt64)? = nil,
         modeProvider: @escaping () -> PointerOrientation = { .portrait },
         name: String? = nil
     ) {
         self.frameProvider = frameProvider
+        self.frameGenerationProvider = frameGenerationProvider
         self.modeProvider = modeProvider
         self.peripheral = BLEHIDPeripheral(name: name)
         self.verbose = ProcessInfo.processInfo.environment["MIRRORUE_BLE_TRACE"] == "1"
@@ -169,18 +176,40 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
             logPairingHintIfNeeded()
             return
         }
+        let started = CFAbsoluteTimeGetCurrent()
         guard positionPointer(hidX: hidX, hidY: hidY) else { return }
+        let positioned = CFAbsoluteTimeGetCurrent()
         performClick()
+        if verbose {
+            fputs(
+                String(
+                    format: "BLEHID: tap done — position %.0fms, click %.0fms\n",
+                    (positioned - started) * 1000,
+                    (CFAbsoluteTimeGetCurrent() - positioned) * 1000
+                ),
+                stderr
+            )
+        }
     }
 
-    private func performClick(holdMicroseconds: useconds_t = 80_000) {
+    private func performClick(holdMicroseconds: useconds_t = 60_000) {
         peripheral.sendMouse(buttons: 1, dx: 0, dy: 0)
         usleep(holdMicroseconds)
         peripheral.sendMouse(buttons: 0, dx: 0, dy: 0)
-        usleep(50_000)
+        usleep(30_000)
     }
 
     private func snapshot() -> PointerFrame? {
+        if let generationProvider = frameGenerationProvider {
+            let generation = generationProvider()
+            if let cached = cachedSnapshot, cached.generation == generation {
+                return cached.frame
+            }
+            guard let pixelBuffer = frameProvider(),
+                  let frame = PointerFrame(pixelBuffer: pixelBuffer) else { return nil }
+            cachedSnapshot = (generation, frame)
+            return frame
+        }
         guard let pixelBuffer = frameProvider() else { return nil }
         return PointerFrame(pixelBuffer: pixelBuffer)
     }
@@ -238,6 +267,26 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
            hypot(corner.x - target.x, corner.y - target.y) >= minimumReferenceDistance {
             return true
         }
+        // The screen changed (for example, a tap opened a page), but the
+        // pointer stayed at the last closed-loop position. When that known
+        // position is far from the new target, reuse the current frame as the
+        // reference and treat the known position as the ghost — no corner
+        // parking round-trip needed.
+        let reuseDistance = max(minimumReferenceDistance, ghostIgnoreRadius + 50)
+        if pointerCenterFresh, let center = pointerCenter,
+           hypot(center.x - target.x, center.y - target.y) >= reuseDistance {
+            referenceFrame = current
+            referenceCorner = center
+            pointerNeedsSeed = true
+            if verbose {
+                fputs(
+                    "BLEHID trace: reused screen frame as reference at pointer "
+                        + "(\(Int(center.x)),\(Int(center.y)))\n",
+                    stderr
+                )
+            }
+            return true
+        }
         let sw = CGFloat(current.sourceWidth)
         let sh = CGFloat(current.sourceHeight)
         let corners = [
@@ -251,15 +300,16 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
         }) else { return false }
         let sx: Int = corner.x <= 0 ? -1 : 1
         let sy: Int = corner.y <= 0 ? -1 : 1
-        for _ in 0..<14 {
-            peripheral.sendMouse(buttons: 0, dx: sx * 120, dy: sy * 120)
-            usleep(12_000)
+        for _ in 0..<10 {
+            peripheral.sendMouse(buttons: 0, dx: sx * 127, dy: sy * 127)
+            usleep(10_000)
         }
-        usleep(170_000)
+        usleep(140_000)
         guard let fresh = snapshot() else { return false }
         referenceFrame = fresh
         referenceCorner = corner
         pointerCenter = corner
+        pointerCenterFresh = true
         pointerNeedsSeed = true
         if verbose {
             fputs("BLEHID trace: pointer parked at corner (\(Int(corner.x)),\(Int(corner.y)))\n", stderr)
@@ -273,14 +323,24 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
         let sx: Int
         let sy: Int
         if fromCorner, let corner = referenceCorner {
-            sx = corner.x <= 0 ? 1 : -1
-            sy = corner.y <= 0 ? 1 : -1
+            // Move away from the nearest screen edges so the pointer clears
+            // the ghost-ignore radius, even when the reference was taken at
+            // an arbitrary on-screen position instead of a corner.
+            let sw = referenceFrame.map { CGFloat($0.sourceWidth) } ?? 0
+            let sh = referenceFrame.map { CGFloat($0.sourceHeight) } ?? 0
+            sx = corner.x < sw / 2 ? 1 : -1
+            sy = corner.y < sh / 2 ? 1 : -1
         } else {
             let base = pointerCenter ?? target
             sx = target.x >= base.x ? 1 : -1
             sy = target.y >= base.y ? 1 : -1
         }
-        let counts = fromCorner ? 58 : 22
+        // A seeded move must clear ghostIgnoreRadius so the live pointer blob
+        // is not filtered out as the parked ghost.
+        let seedDistance = ghostIgnoreRadius + 60
+        let counts = fromCorner
+            ? min(127, max(58, Int((seedDistance / max(pxPerCount, 1.1)).rounded(.up))))
+            : 22
         let attempts: [(Int, Int)] = fromCorner
             ? [(sx * counts, sy * counts), (sx * (counts + 25), sy * (counts + 20))]
             : [(sx * 22, sy * 22), (sx * 40, sy * 40), (-sx * 22, -sy * 22), (sx * 22, -sy * 22)]
@@ -288,11 +348,16 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
             guard dx != 0 || dy != 0 else { continue }
             let base = fromCorner ? (referenceCorner ?? target) : (pointerCenter ?? target)
             peripheral.sendMouse(buttons: 0, dx: dx, dy: dy)
-            let predicted = CGPoint(x: base.x + Double(dx) * 3.2, y: base.y + Double(dy) * 3.2)
-            if let moved = pollAgainstReference(predicted: predicted, previous: nil, timeoutSeconds: 0.8) {
+            let predicted = CGPoint(
+                x: base.x + Double(dx) * fastPxPerCount,
+                y: base.y + Double(dy) * fastPxPerCount
+            )
+            if let moved = pollAgainstReference(predicted: predicted, previous: nil, timeoutSeconds: 0.55) {
                 pointerCenter = moved.1
+                pointerCenterFresh = true
                 if verbose {
-                    fputs("BLEHID trace: seeded pointer at (\(Int(moved.1.x)),\(Int(moved.1.y)))\n", stderr)
+                    fputs("BLEHID trace: seeded pointer at (\(Int(moved.1.x)),\(Int(moved.1.y)))\n",
+                          stderr)
                 }
                 return moved
             }
@@ -303,29 +368,71 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
     private func pollAgainstReference(
         predicted: CGPoint?,
         previous: CGPoint?,
-        timeoutSeconds: Double = 0.6
+        timeoutSeconds: Double = 0.45
     ) -> (PointerFrame, CGPoint)? {
         let deadline = CFAbsoluteTimeGetCurrent() + timeoutSeconds
-        var lastCenter: CGPoint?
-        var lastFrame: PointerFrame?
+        var fallback: (PointerFrame, CGPoint)?
+        var movedFallback: (PointerFrame, CGPoint)?
+        var lastGeneration: UInt64?
         while CFAbsoluteTimeGetCurrent() < deadline {
-            usleep(28_000)
-            guard let frame = snapshot() else { continue }
-            guard let center = locateAgainstReference(frame, predicted: lastCenter ?? predicted) else { continue }
-            if let previous, hypot(center.x - previous.x, center.y - previous.y) < 1.2 {
+            if let generationProvider = frameGenerationProvider {
+                let generation = generationProvider()
+                if generation == lastGeneration {
+                    usleep(3_000)
+                    continue
+                }
+                lastGeneration = generation
+            }
+            guard let frame = snapshot() else { usleep(4_000); continue }
+            guard let center = locateAgainstReference(frame, predicted: predicted ?? fallback?.1) else {
+                usleep(6_000)
                 continue
             }
-            if let last = lastCenter,
-               hypot(center.x - last.x, center.y - last.y) <= 2 {
+            if let previous {
+                let mx = center.x - previous.x
+                let my = center.y - previous.y
+                let distance = hypot(mx, my)
+                if distance < 1.2 {
+                    usleep(6_000)
+                    continue
+                }
+                if let predicted {
+                    let wx = predicted.x - previous.x
+                    let wy = predicted.y - previous.y
+                    let wantLength = hypot(wx, wy)
+                    if wantLength > 0.5 {
+                        // Reject blobs that moved opposite to the commanded
+                        // direction (icon hover animations, transient art).
+                        if mx * wx + my * wy < 0 {
+                            usleep(6_000)
+                            continue
+                        }
+                        // Pointer acceleration can exceed the linear estimate.
+                        // Prefer a plausible blob, but keep the moved blob as a
+                        // fallback in case acceleration is extreme.
+                        if distance > wantLength * 3.5 + 60 {
+                            movedFallback = (frame, center)
+                            usleep(6_000)
+                            continue
+                        }
+                    }
+                }
+                // First plausible observation is enough; CMIO frames are
+                // already 30 fps, so waiting for a second identical frame just
+                // adds latency to every pointer step.
                 return (frame, center)
             }
-            lastCenter = center
-            lastFrame = frame
+            fallback = (frame, center)
+            // A seed move needs one settled frame; check once more shortly.
+            usleep(20_000)
+            if let frame2 = snapshot(),
+               let center2 = locateAgainstReference(frame2, predicted: center),
+               hypot(center2.x - center.x, center2.y - center.y) <= 3 {
+                return (frame2, center2)
+            }
+            return fallback
         }
-        if let center = lastCenter, let frame = lastFrame {
-            return (frame, center)
-        }
-        return nil
+        return movedFallback ?? fallback
     }
 
     private func positionPointer(hidX: Int, hidY: Int) -> Bool {
@@ -351,6 +458,7 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
         if !pointerNeedsSeed, let located = locateAgainstReference(frame, predicted: pointerCenter) {
             center = located
             pointerCenter = located
+            pointerCenterFresh = true
         } else {
             guard let seeded = seedPointer(toward: target0, fromCorner: pointerNeedsSeed) else {
                 if !didLogPointerFailure {
@@ -385,19 +493,24 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
                 }
                 return true
             }
-            var cx = Int((dx / pxPerCount).rounded())
-            var cy = Int((dy / pxPerCount).rounded())
+            // iOS pointer acceleration is non-linear: small corrections move
+            // ~2.5 px per count while large flicks reach ~5 px per count. Keep
+            // two gains so fine steps and long moves both converge in one try.
+            let useFast = hypot(dx, dy) / fastPxPerCount >= 24
+            let gain = useFast ? fastPxPerCount : pxPerCount
+            var cx = Int((dx / gain).rounded())
+            var cy = Int((dy / gain).rounded())
             if abs(dx) > 5 && cx == 0 { cx = dx > 0 ? 1 : -1 }
             if abs(dy) > 5 && cy == 0 { cy = dy > 0 ? 1 : -1 }
-            cx = max(-36, min(36, cx))
-            cy = max(-36, min(36, cy))
+            cx = max(-maximumMoveCounts, min(maximumMoveCounts, cx))
+            cy = max(-maximumMoveCounts, min(maximumMoveCounts, cy))
             if cx == 0 && cy == 0 { break }
 
             let previous = center
             peripheral.sendMouse(buttons: 0, dx: cx, dy: cy)
             let predicted = CGPoint(
-                x: previous.x + Double(cx) * pxPerCount,
-                y: previous.y + Double(cy) * pxPerCount
+                x: previous.x + Double(cx) * gain,
+                y: previous.y + Double(cy) * gain
             )
             guard let moved = pollAgainstReference(predicted: predicted, previous: previous) else {
                 // Hovering over a Home Screen icon animates the icon and can
@@ -426,14 +539,19 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
             if denom > 0 {
                 let measured = (obsDx * Double(cx) + obsDy * Double(cy)) / denom
                 if measured > 0.4 {
-                    pxPerCount = min(6.0, max(1.1, pxPerCount * 0.55 + measured * 0.45))
+                    let clamped = min(12.0, max(1.1, measured))
+                    if hypot(Double(cx), Double(cy)) >= 24 {
+                        fastPxPerCount = fastPxPerCount * 0.3 + clamped * 0.7
+                    } else {
+                        pxPerCount = pxPerCount * 0.3 + clamped * 0.7
+                    }
                 }
             }
             if verbose {
                 fputs(
                     "BLEHID trace: i=\(iterations) c=(\(Int(previous.x)),\(Int(previous.y))) "
                         + "t=(\(Int(target.x)),\(Int(target.y))) d=(\(Int(dx)),\(Int(dy))) "
-                        + "cmd=(\(cx),\(cy)) est=\(String(format: "%.2f", pxPerCount)) "
+                        + "cmd=(\(cx),\(cy)) est=\(String(format: "%.2f", gain)) "
                         + "-> (\(Int(moved.1.x)),\(Int(moved.1.y)))\n",
                     stderr
                 )
@@ -441,6 +559,7 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
             frame = moved.0
             center = moved.1
             pointerCenter = moved.1
+            pointerCenterFresh = true
             iterations += 1
         }
         let finalTarget = targetPoint(hidX: hidX, hidY: hidY, frame: frame)
@@ -518,9 +637,9 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
         // pointer, so dragging uses open-loop relative steps at the measured
         // slow speed.
         peripheral.sendMouse(buttons: 1, dx: 0, dy: 0)
-        usleep(70_000)
+        usleep(50_000)
         var estimated = pointerCenter ?? CGPoint.zero
-        let dragEstimate = max(2.2, min(pxPerCount, 4.5))
+        let dragEstimate = max(2.2, min(fastPxPerCount, 6.0))
         var frame: PointerFrame? = nil
         let maxDuration: CFTimeInterval = 10.0
 
@@ -541,31 +660,32 @@ public final class BLEHIDBackend: ControlHIDBackend, @unchecked Sendable {
             let distance = hypot(dx, dy)
             if shouldRelease && distance <= 8 { break }
             if !shouldRelease && distance <= 2 {
-                usleep(12_000)
+                usleep(10_000)
                 continue
             }
             if distance < 0.8 {
-                usleep(10_000)
+                usleep(8_000)
                 continue
             }
             var cx = Int((dx / dragEstimate).rounded())
             var cy = Int((dy / dragEstimate).rounded())
             if abs(dx) > 3 && cx == 0 { cx = dx > 0 ? 1 : -1 }
             if abs(dy) > 3 && cy == 0 { cy = dy > 0 ? 1 : -1 }
-            cx = max(-14, min(14, cx))
-            cy = max(-14, min(14, cy))
+            cx = max(-24, min(24, cx))
+            cy = max(-24, min(24, cy))
             if cx == 0 && cy == 0 {
-                usleep(8_000)
+                usleep(6_000)
                 continue
             }
             peripheral.sendMouse(buttons: 1, dx: cx, dy: cy)
             estimated.x += Double(cx) * dragEstimate
             estimated.y += Double(cy) * dragEstimate
-            usleep(18_000)
+            usleep(14_000)
         }
         peripheral.sendMouse(buttons: 0, dx: 0, dy: 0)
-        usleep(45_000)
+        usleep(30_000)
         pointerCenter = estimated
+        pointerCenterFresh = false
         finishDrag(generation: generation)
         if verbose {
             fputs("BLEHID: drag finished at estimated \(Int(estimated.x)),\(Int(estimated.y))\n", stderr)

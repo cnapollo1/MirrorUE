@@ -2093,6 +2093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func startBLEHIDControl(info: DeviceInfo) async {
         let backend = BLEHIDBackend(
             frameProvider: { [weak self] in self?.metalView?.latestPixelBuffer() },
+            frameGenerationProvider: { [weak self] in self?.metalView?.latestFrameGeneration() ?? 0 },
             modeProvider: { [weak self] in
                 guard let mode = self?.metalView?.touchMode else { return .portrait }
                 switch mode {
@@ -3048,6 +3049,9 @@ final class FrameView: MTKView, MTKViewDelegate {
     private let touchIndicator = TouchIndicatorOverlay(frame: .zero)
     /// Latest CoreMediaIO frame for screenshot / recording.
     private var lastPixelBuffer: CVPixelBuffer?
+    /// Incremented on every new capture frame; lets consumers skip unchanged
+    /// frames without re-converting pixels.
+    private var frameGeneration: UInt64 = 0
 
     // ── Streaming encoder (120fps @ 800Mbps) ────────────────────────────────────
     // Two concurrent encoder slots: at 120fps we have 8.3ms per frame.
@@ -3353,6 +3357,7 @@ final class FrameView: MTKView, MTKViewDelegate {
             }
             uploadLock.lock()
             lastPixelBuffer = pixelBuffer
+            frameGeneration &+= 1
             uploadLock.unlock()
             bumpFPS()
             pushWebStream(pixelBuffer: pixelBuffer)
@@ -3370,6 +3375,7 @@ final class FrameView: MTKView, MTKViewDelegate {
         // Publish the retained reference under the same lock used by readers;
         // unsynchronised strong-reference reads/writes can corrupt ARC.
         lastPixelBuffer = pixelBuffer
+        frameGeneration &+= 1
         liveCapture = slot
         zeroCopySlots = true
         let needContinuous = !continuousCapture
@@ -3396,6 +3402,12 @@ final class FrameView: MTKView, MTKViewDelegate {
         uploadLock.lock()
         defer { uploadLock.unlock() }
         return lastPixelBuffer
+    }
+
+    func latestFrameGeneration() -> UInt64 {
+        uploadLock.lock()
+        defer { uploadLock.unlock() }
+        return frameGeneration
     }
 
     /// Stop redrawing the last frame after the video source disappears, so the
