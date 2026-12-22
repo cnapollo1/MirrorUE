@@ -31,9 +31,18 @@ let package = Package(
                 .linkedFramework("AppKit"),
             ]
         ),
+        .target(
+            name: "BLEHIDKit",
+            dependencies: ["ControlKit"],
+            path: "Sources/BLEHIDKit",
+            linkerSettings: [
+                .linkedFramework("CoreBluetooth"),
+                .linkedFramework("CoreVideo"),
+            ]
+        ),
         .executableTarget(
             name: "MirrorUEApp",
-            dependencies: ["DeviceKit", "MediaKit", "ControlKit"],
+            dependencies: ["DeviceKit", "MediaKit", "ControlKit", "BLEHIDKit"],
             path: "Sources/MirrorUEApp",
             linkerSettings: [
                 .linkedFramework("Cocoa"),

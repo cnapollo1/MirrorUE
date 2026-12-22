@@ -11,6 +11,18 @@ public final class TunnelSession: @unchecked Sendable {
     public var transportOverride: String?
     private var process: Process?
     private var logPipe: Pipe?
+    private let logStateLock = NSLock()
+    private var _sawUnsupportedTunnel = false
+    private var engineLogTail = ""
+
+    /// True when the engine reported that this device has no no-root
+    /// CoreDevice tunnel (iOS < 17.4). Callers can fall back to a different
+    /// HID transport instead of retrying the engine.
+    public var sawUnsupportedTunnel: Bool {
+        logStateLock.lock()
+        defer { logStateLock.unlock() }
+        return _sawUnsupportedTunnel
+    }
 
     public init(device: DeviceInfo, httpPort: Int = 8080) {
         self.device = device
@@ -105,10 +117,18 @@ public final class TunnelSession: @unchecked Sendable {
         p.standardOutput = pipe
         p.standardError = pipe
         logPipe = pipe
-        pipe.fileHandleForReading.readabilityHandler = { h in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
-            if !data.isEmpty, let s = String(data: data, encoding: .utf8) {
+            if data.isEmpty {
+                // EOF: the engine exited or closed the pipe. Without clearing
+                // the handler, the readability source keeps firing with empty
+                // data and spins a CPU core.
+                h.readabilityHandler = nil
+                return
+            }
+            if let s = String(data: data, encoding: .utf8) {
                 fputs(s, stderr)
+                self?.recordEngineLog(s)
             }
         }
         try p.run()
@@ -127,6 +147,9 @@ public final class TunnelSession: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if let process, !process.isRunning {
+                // Let the stderr readability handler receive the final lines
+                // (e.g. unsupported-tunnel diagnostics) before callers inspect them.
+                try? await Task.sleep(nanoseconds: 150_000_000)
                 throw TunnelError.exited(process.terminationStatus)
             }
             do {
@@ -162,6 +185,26 @@ public final class TunnelSession: @unchecked Sendable {
 
     /// Optional callback when the engine process exits unexpectedly.
     public var onProcessExit: ((Int32) -> Void)?
+
+    private func recordEngineLog(_ chunk: String) {
+        logStateLock.lock()
+        if _sawUnsupportedTunnel {
+            logStateLock.unlock()
+            return
+        }
+        engineLogTail += chunk
+        if engineLogTail.count > 4096 {
+            engineLogTail = String(engineLogTail.suffix(2048))
+        }
+        let lower = engineLogTail.lowercased()
+        if lower.contains("coredeviceproxy unavailable")
+            || lower.contains("no-root userspace tunnel unavailable")
+            || lower.contains("userspacetunnelunavailableerror")
+            || lower.contains("needs ios 17.4") {
+            _sawUnsupportedTunnel = true
+        }
+        logStateLock.unlock()
+    }
 
     deinit { stop() }
 

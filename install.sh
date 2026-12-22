@@ -95,6 +95,8 @@ cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
   <key>NSHighResolutionCapable</key><true/>
   <key>NSCameraUsageDescription</key>
   <string>MirrorUE needs camera permission to capture your iPhone screen at 120 FPS via CoreMediaIO.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>MirrorUE uses Bluetooth Low Energy as a keyboard and mouse to control iOS 16 iPhones through AssistiveTouch.</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict>
 </plist>

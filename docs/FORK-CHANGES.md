@@ -265,3 +265,73 @@ python3 -m PyInstaller --noconfirm --clean --onedir --name MirrorUEEngine \
 | 端口校验 | `/v1/status` 增加 `udid`，worker 就绪时校验端口归属，防串台 |
 
 用法见 `tools/control/README.md`。
+
+---
+
+## 八、iOS 16（< 17.4）BLE HID 控制后端
+
+iOS 16 没有 CoreDeviceProxy，免 root 建不了 CoreDevice HID 隧道（旧逻辑会一直显示
+`Couldn’t connect`，只能看画面）。现在 USB 连接时若引擎报告 `CoreDeviceProxy unavailable
+(iOS < 17.4)` / `No-root userspace tunnel unavailable`，Mac 会自动切换为 **BLE HID**
+控制后端：Mac 通过 CoreBluetooth 广播 HID over GATT（相对鼠标 + 键盘 + Consumer），
+iPhone 在辅助触控里把 `MirrorUE` 当作蓝牙鼠标/键盘连接即可。
+
+### 使用步骤（iPhone X / iOS 16.7.16 已验证）
+
+1. iPhone 用 USB 连 Mac、解锁。
+2. iPhone `设置 → 辅助功能 → 触控 → 辅助触控` → 打开。
+3. 同一页 `设备 → 蓝牙设备` → 选择 **MirrorUE**（Mac 需开启蓝牙并授权 MirrorUE 使用蓝牙）。
+4. 正常启动 MirrorUE（`./bin/MirrorUE --udid <UDID> --transport usb --web --web-port 8090`）。
+   首次连接时引擎会先报错再自动切换，日志出现：
+   `MirrorUE: iOS ? has no CoreDevice HID tunnel — using Bluetooth HID fallback`
+   `BLEHID: host subscribed to relativeMouse ...`
+
+### 实现要点
+
+- 新增 target `BLEHIDKit`：
+  - `BLEHIDPeripheral`：GATT 服务 0x1812（HID）、0x180A（Device Info）、0x180F（Battery）、0x1801（GATT）；
+    报告 ID：1 键盘、3 相对鼠标（buttons/dx/dy/wheel）、4 Consumer；订阅/退订与 pending 队列流控。
+  - `PointerFrame` + `BLEHIDBackend`：CMIO 画面做闭环指针定位。iOS 16 的指针加速曲线
+    非线性，线性校准不可靠，因此采用「参考帧 + 角标停放」法：
+    1. 向离目标最远的屏幕角落发送大量相对移动，把指针压到角落并截取参考帧（角标 ghost blob 忽略半径 170 px）。
+    2. 向屏幕内推一下让指针出现在参考帧 diff 中；之后每次相对移动后都在参考帧 diff 里找
+       29×29 左右的圆形指针 blob（RGB 最大通道差 > 6，面积/长宽比/填充率过滤图标高亮和状态栏噪声），
+       等待连续两帧稳定后再更新位置，按 `HID 位移 → 像素` 实测比例闭环逼近目标。
+    3. 指针悬停在主屏图标上时图标动画会与指针合并；最后一步若预测位置已在容差内则直接点击。
+  - `tap`：闭环定位 → 鼠标左键按/放（80 ms）。`touch`/`release`（鼠标拖动、脚本 swipe）：
+    先闭环定位到起点，再按住左键做相对移动，松手；拖动过程开环使用定位阶段测得的比例。
+  - `button`：Home = `Cmd+H`、Lock = `Cmd+L`（iOS 16 上 Consumer AC Home 不触发 Home）；
+    Volume/Mute 用 Consumer 0xE9/0xEA/0xE2。键盘修饰键按 ControlKit 位序转换到 HID。
+  - `pasteText`：ASCII 直接发键；非 ASCII 的汉字尝试转拼音 + 空格（依赖手机处于拼音输入源），
+    其余字符跳过。
+- `ControlKit`：新增 `ControlHIDBackend` 协议，`ControlClient` 增加 `backend` 属性；
+  设置后 `button/key/touch/tap/releaseTouch/pasteText/keyboardReset` 全部改走 BLE 后端，
+  桌面窗口、Web `/v1/*`、Workflow 播放器复用同一入口。
+- `App.swift`：`/status` 新增 `controlBackend`（`ble-hid` / `coredevice`）、`controlsReady`、
+  `bleHID`（`name/state/advertising/subscribed/reports/pairing`）；`udid` 在无引擎时回退 `lastBootDevice`；
+  连接徽标显示 `coremediaio · BLE HID`；诊断输入传输显示 `Bluetooth HID (BLE)`。
+  `TunnelSession` 捕获引擎 stderr 里的 `CoreDeviceProxy unavailable / no-root userspace tunnel`
+  作为自动切换信号（`MIRRORUE_FORCE_BLE_HID=1` 可跳过引擎直接走 BLE，`MIRRORUE_DISABLE_BLE_HID=1` 禁用回退）。
+- `install.sh` Info.plist 增加 `NSBluetoothAlwaysUsageDescription`。
+
+### 环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `MIRRORUE_DISABLE_BLE_HID` | `1` = 不在引擎失败后回退 BLE（保持旧行为） |
+| `MIRRORUE_FORCE_BLE_HID` | `1` = USB 模式直接使用 BLE 后端，不启动引擎 |
+| `MIRRORUE_BLE_NAME` | 覆盖广播/配对名（默认 `MirrorUE`） |
+| `MIRRORUE_BLE_TRACE` | `1` = 在 stderr 输出指针 blob/定位步骤调试日志 |
+
+### 已知限制
+
+- 每台 iPhone 用单个 BLE HID 外设；同一 Mac 同时开多个 iOS 16 实例时会争用同一 BLE 广播（建议一次一台 iOS 16）。
+- 指针为**相对指针**：单指针，不支持双指缩放/旋转；tap 一次约 1–3 秒（含角标泊靠/闭环逼近），
+  跨屏幕/切 App 后需要重新建参考帧。`/v1/home` 仍是 CoreDevice 宏（jiggle 点击 + 两次上滑手势），
+  BLE 下较慢但最终可达主屏；桌面 Dock 的 Home 按钮走 `button("home")` 的 `Cmd+H`，更快。
+- 键盘输入走手机当前硬件键盘输入源；ASCII/数字/标点已验证（Notes 中自动更正/首字母大写属 iOS 行为）。
+  中文需手机切到拼音输入源，按拼音首候选输入；emoji 等无 HID 键位的字符不支持。
+- `button("lock")` 以 `Cmd+L` 发送，音量使用 Consumer 报告（未逐一实测）。
+- 首次启动需要 macOS 蓝牙 TCC 授权；从终端/托管进程启动时授权会记在宿主进程名下。
+- 已验证（iPhone X iOS 16.7.16）：BLE 自动回退/订阅；`/v1/tap` 打开设置与电池页；`/v1/swipe` 滚动列表；
+  `/v1/type` 英文/数字/空格写入备忘录；`/v1/button home` 的 `Cmd+H` 与 `/v1/home` 宏回主屏。

@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 import DeviceKit
 import MediaKit
 import ControlKit
+import BLEHIDKit
 
 @main
 enum MirrorUEMain {
@@ -187,6 +188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recognizedText: [AgentRecognizedText]
     )?
     var session: TunnelSession?
+    private var bleBackend: BLEHIDBackend?
+    private var usingBLEHID = false
+    private let bleDisplayCodec = "coremediaio · BLE HID"
     var codecLabel = "muvs3"
     /// Link actually in use ("usb" or "wifi") — distinct from the physical
     /// usbmux connection type (a phone can be plugged for charging/pairing
@@ -915,13 +919,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         api.statusProvider = { [weak self] in
             guard let self else { return [:] }
+            let backendName = self.usingBLEHID
+                ? "ble-hid"
+                : (self.session != nil ? "coredevice" : "none")
             return [
                 "connected": self.didRevealMirror,
                 "device": self.cachedDeviceName,
-                "udid": self.session?.device.udid ?? "",
+                "udid": self.session?.device.udid ?? self.lastBootDevice?.udid ?? "",
                 "codec": self.codecLabel,
                 "state": self.connectionState.title,
                 "engineAlive": self.session?.isAlive ?? false,
+                "controlBackend": backendName,
+                "controlsReady": self.controlsReady,
+                "bleHID": self.bleBackend?.statusPayload ?? [:],
                 "displayFps": self.metalView?.fps ?? 0,
                 "captureFps": self.capture?.inboundFps ?? 0,
                 "apiPort": Int(LocalAPIServer.shared.port),
@@ -1851,10 +1861,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         connecting = nil
         didRevealMirror = true
         if controlsReady {
-            applyConnectionState(.connected(codec: codecLabel))
+            applyConnectionState(.connected(codec: usingBLEHID ? bleDisplayCodec : codecLabel))
         } else {
             // Screen-first USB: the picture is live; tunnel/HID are still coming up.
-            let link = activeLinkTransport == "wifi" ? "Wi‑Fi · HID" : "USB · HID"
+            let link: String
+            if usingBLEHID {
+                link = "USB · BLE HID"
+            } else {
+                link = activeLinkTransport == "wifi" ? "Wi‑Fi · HID" : "USB · HID"
+            }
             applyConnectionState(.connectingControls(link: link))
         }
         maybeShowFirstHints()
@@ -1937,6 +1952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         didFinishBoot = false
         controlsReady = false
         lastBootDevice = info
+        stopBLEHIDBackend()
         session?.stop()
         session = nil
         let peer = (try? Usbmux.controlPeer(for: info.udid)) ?? info
@@ -1953,6 +1969,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // first; the first frame is revealed immediately and controls follow.
         let screenFirst = linkTransport == "usb" && args.source != "airplay"
             && !skipCMIO && !engineStreamRequested
+        let bleMode = screenFirst && self.shouldUseBLEHID(for: info, linkTransport: linkTransport)
         DispatchQueue.main.async {
             self.activeLinkTransport = linkTransport
             self.showConnecting(
@@ -1973,6 +1990,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 DispatchQueue.main.async {
                     self.applyConnectionState(.openingTunnel(link: link))
                 }
+            }
+            if bleMode {
+                await startBLEHIDControl(info: info)
+                recoveryAttempt = 0
+                engineRecoveryAttempt = 0
+                didFinishBoot = true
+                return
             }
             let session = TunnelSession(device: peer, httpPort: args.httpPort)
             session.transportOverride = explicitTransport
@@ -2008,6 +2032,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             engineRecoveryAttempt = 0
             didFinishBoot = true
         } catch {
+            // iOS < 17.4 has no CoreDeviceProxy / no-root tunnel; switch to the
+            // Bluetooth HID (AssistiveTouch) backend instead of retrying.
+            if screenFirst, bleHIDAvailable(linkTransport: linkTransport),
+               self.session?.sawUnsupportedTunnel == true,
+               ProcessInfo.processInfo.environment["MIRRORUE_DISABLE_BLE_HID"] != "1" {
+                self.session?.stop()
+                self.session = nil
+                await startBLEHIDControl(info: info)
+                recoveryAttempt = 0
+                engineRecoveryAttempt = 0
+                didFinishBoot = true
+                return
+            }
             // One automatic retry for flaky tunnel bring-up.
             if recoveryAttempt < 2 {
                 recoveryAttempt += 1
@@ -2023,6 +2060,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func stopBLEHIDBackend() {
+        if bleBackend != nil || usingBLEHID {
+            bleBackend?.stop()
+            bleBackend = nil
+            usingBLEHID = false
+            control.backend = nil
+        }
+    }
+
+    /// iOS versions before 17.4 have no CoreDeviceProxy lockdown service, so
+    /// the CoreDevice HID tunnel cannot be built over USB without root. The
+    /// default path lets the engine report that condition and falls back in
+    /// `boot(device:)`; MIRRORUE_FORCE_BLE_HID=1 skips the engine attempt.
+    private func shouldUseBLEHID(for info: DeviceInfo, linkTransport: String) -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["MIRRORUE_DISABLE_BLE_HID"] == "1" { return false }
+        guard env["MIRRORUE_FORCE_BLE_HID"] == "1" else { return false }
+        return bleHIDAvailable(linkTransport: linkTransport)
+    }
+
+    private func bleHIDAvailable(linkTransport: String) -> Bool {
+        guard linkTransport == "usb", args.source != "airplay" else { return false }
+        let env = ProcessInfo.processInfo.environment
+        let streamRaw = env["MIRRORUE_DISPLAY_STREAM"]?.lowercased()
+        if env["MIRRORUE_SKIP_CMIO"] == "1" || streamRaw == "1" || streamRaw == "true" || streamRaw == "yes" {
+            return false
+        }
+        return true
+    }
+
+    private func startBLEHIDControl(info: DeviceInfo) async {
+        let backend = BLEHIDBackend(
+            frameProvider: { [weak self] in self?.metalView?.latestPixelBuffer() },
+            modeProvider: { [weak self] in
+                guard let mode = self?.metalView?.touchMode else { return .portrait }
+                switch mode {
+                case .portrait: return .portrait
+                case .buffer: return .buffer
+                case .landscape(.right): return .landscapeRight
+                case .landscape(.left): return .landscapeLeft
+                }
+            }
+        )
+        DispatchQueue.main.async {
+            self.bleBackend = backend
+            self.usingBLEHID = true
+            self.control.hidSocketPath = nil
+            self.control.backend = backend
+            backend.start()
+            self.controlsReady = true
+            if self.didRevealMirror {
+                self.applyConnectionState(.connected(codec: self.bleDisplayCodec))
+            } else if self.connecting != nil {
+                self.applyConnectionState(.connectingControls(link: "USB · BLE HID"))
+            }
+            self.status.stringValue = "BLE HID · \(backend.peripheral.localName)"
+        }
+        fputs(
+            "MirrorUE: iOS \(info.productVersion ?? "?") has no CoreDevice HID tunnel — "
+                + "using Bluetooth HID fallback (pair \"\(backend.peripheral.localName)\" via "
+                + "AssistiveTouch → Devices → Bluetooth Devices)\n",
+            stderr
+        )
+    }
+
     /// Create and start the CoreMediaIO screen capture source. Kept separate so
     /// the USB path can start the screen before the CoreDevice tunnel.
     private func makeCMIOCapture(udid explicitUDID: String? = nil) -> DeviceScreenCapture {
@@ -2036,7 +2138,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.codecLabel = "coremediaio"
                 fputs("MediaKit: presenting via \(name)\n", stderr)
                 if self.controlsReady, self.didRevealMirror {
-                    self.applyConnectionState(.connected(codec: "screen · \(name)"))
+                    let codec = self.usingBLEHID ? self.bleDisplayCodec : "screen · \(name)"
+                    self.applyConnectionState(.connected(codec: codec))
                 }
             }
         }
@@ -2669,6 +2772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ?? LatencyWindow.Snapshot(p50Ms: 0, p95Ms: 0, count: 0)
         let peer = lastBootDevice
         let input: String = {
+            if usingBLEHID { return "Bluetooth HID (BLE)" }
             if control.hidSocketPath != nil { return activeLinkTransport == "wifi" ? "CoreDevice Wi‑Fi HID" : "CoreDevice USB HID" }
             return "HTTP fallback"
         }()
@@ -2701,6 +2805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sleepObservers.removeAll()
         picker?.stopPolling()
         session?.stop()
+        stopBLEHIDBackend()
         muvsReader?.stop()
         audioReader?.stop()
         capture?.stop()

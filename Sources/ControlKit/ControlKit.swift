@@ -65,6 +65,23 @@ public final class ControlClient: @unchecked Sendable {
     }
     private var hid: HidSocketClient?
     private let session: URLSession
+    private let backendLock = NSLock()
+    private var _backend: (any ControlHIDBackend)?
+
+    /// When set, input is delivered through this transport instead of the
+    /// CoreDevice engine HID socket / HTTP API (used for iOS < 17.4 devices).
+    public var backend: (any ControlHIDBackend)? {
+        get {
+            backendLock.lock()
+            defer { backendLock.unlock() }
+            return _backend
+        }
+        set {
+            backendLock.lock()
+            _backend = newValue
+            backendLock.unlock()
+        }
+    }
 
     public init(baseURL: URL = URL(string: "http://127.0.0.1:8080")!) {
         self.baseURL = baseURL
@@ -75,6 +92,10 @@ public final class ControlClient: @unchecked Sendable {
     }
 
     public func button(_ name: String, state: String = "press") {
+        if let backend {
+            backend.button(name, state: state)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.button(name, state: state)
             // Press alone leaves Indigo buttons stuck; click = press + release.
@@ -90,6 +111,10 @@ public final class ControlClient: @unchecked Sendable {
     }
 
     public func key(down: Bool, usage: UInt16, character: String = "", mods: UInt8 = 0) {
+        if let backend {
+            backend.key(down: down, usage: usage, character: character, mods: mods)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.key(down: down, usage: usage, character: character, mods: mods)
             return
@@ -103,6 +128,10 @@ public final class ControlClient: @unchecked Sendable {
     }
 
     public func touch(type: String, x: Int, y: Int) {
+        if let backend {
+            backend.touch(type: type, x: x, y: y)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.touch(type: type, x: x, y: y)
             return
@@ -112,6 +141,10 @@ public final class ControlClient: @unchecked Sendable {
 
     /// Finger tap (press + release) — preferred over separate contact/release posts.
     public func tap(x: Int, y: Int) {
+        if let backend {
+            backend.tap(x: x, y: y)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.tap(x: x, y: y)
             return
@@ -125,6 +158,10 @@ public final class ControlClient: @unchecked Sendable {
 
     /// Release with a minimum press duration (mouse / trackpad clicks).
     public func releaseTouch(x: Int, y: Int, minHoldUs: UInt32 = 140_000, pressedAt: UInt64) {
+        if let backend {
+            backend.releaseTouch(x: x, y: y, minHoldUs: minHoldUs, pressedAt: pressedAt)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.release(x: x, y: y, minHoldUs: minHoldUs, pressedAt: pressedAt)
             return
@@ -138,6 +175,10 @@ public final class ControlClient: @unchecked Sendable {
     }
 
     public func instant(hard: Bool = false) {
+        if let backend {
+            backend.instant(hard: hard)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.instant(hard: hard)
             return
@@ -146,6 +187,10 @@ public final class ControlClient: @unchecked Sendable {
     }
 
     public func musicSafe(_ on: Bool) {
+        if let backend {
+            backend.musicSafe(on)
+            return
+        }
         if let hid, hid.isAvailable {
             hid.musicSafe(on)
             return
@@ -158,6 +203,10 @@ public final class ControlClient: @unchecked Sendable {
     /// The HID engine writes the pasteboard through the CoreDevice pasteboard
     /// service, so this works for CJK / emoji that have no HID key usage.
     public func pasteText(_ text: String) async {
+        if let backend {
+            await backend.pasteText(text)
+            return
+        }
         _ = try? await requestJSON(
             method: "POST",
             path: "/paste-text",
@@ -168,6 +217,10 @@ public final class ControlClient: @unchecked Sendable {
 
     /// Release every virtual key on the phone (clear stuck WASD / Shift).
     public func keyboardReset() {
+        if let backend {
+            backend.keyboardReset()
+            return
+        }
         if let hid, hid.isAvailable {
             hid.keyboardReset()
             return
